@@ -1,0 +1,6 @@
+{
+    "name": "History",
+    "version": { "plugin": "0.1", "core": ["1.5"] },
+    "type": "View",
+    "dependencies": []
+}

@@ -175,6 +175,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     connect(&history, &QAbstractItemModel::modelReset, this, refresh);
     connect(&history, &QAbstractItemModel::rowsRemoved, this, refresh);
     connect(&history, &QAbstractItemModel::rowsInserted, this, refresh);
+    // Finishing a run can move the existing row into or out of a search.
+    connect(filter, &QAbstractItemModel::rowsRemoved, this, refresh);
+    connect(filter, &QAbstractItemModel::rowsInserted, this, refresh);
 
     // Stay on the latest entry unless the user has scrolled back to read earlier steps.
     connect(filter, &QAbstractItemModel::rowsInserted, tree, [tree] {

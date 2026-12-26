@@ -127,40 +127,59 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     datasets->setAccessibleName(QObject::tr("Dataset"));
     views->addItem(QObject::tr("All views"));
     views->addItem(QObject::tr("Follow active view"));
-    views->setToolTip(QObject::tr("Includes related views for synchronized controls and shared selections."));
+    views->setToolTip(QObject::tr("Filter by view, including shared selections and linked changes."));
+    views->setItemData(0, QObject::tr("Remove the view filter."), Qt::ToolTipRole);
+    views->setItemData(1, QObject::tr("Switch the filter as you switch views."), Qt::ToolTipRole);
     datasets->addItem(QObject::tr("All datasets"));
+    datasets->setToolTip(QObject::tr("Show activity associated with a dataset."));
+    datasets->setItemData(0, QObject::tr("Remove the dataset filter."), Qt::ToolTipRole);
     for (auto* box : { views, datasets }) {
         box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         box->setMinimumContentsLength(16);
     }
-    grid->addWidget(new QLabel(QObject::tr("View"), content), 0, 0);
+    auto* viewLabel = new QLabel(views->accessibleName(), content);
+    auto* datasetLabel = new QLabel(datasets->accessibleName(), content);
+    viewLabel->setToolTip(views->toolTip());
+    datasetLabel->setToolTip(datasets->toolTip());
+    grid->addWidget(viewLabel, 0, 0);
     grid->addWidget(views, 0, 1, 1, 2);
-    grid->addWidget(new QLabel(QObject::tr("Dataset"), content), 1, 0);
+    grid->addWidget(datasetLabel, 1, 0);
     grid->addWidget(datasets, 1, 1, 1, 2);
 
     auto* all = new QCheckBox(QObject::tr("All activities"), content);
+    all->setToolTip(QObject::tr("Select or clear all activity categories."));
     all->setChecked(true);
     grid->addWidget(all, 2, 0, 1, 3);
-    const QList<QPair<Activity, QString>> labels{
-        {Activity::Views, QObject::tr("Views")}, {Activity::Data, QObject::tr("Data")},
-        {Activity::Visualization, QObject::tr("Visualization")}, {Activity::Navigation, QObject::tr("Navigation")},
-        {Activity::Selection, QObject::tr("Selection")}, {Activity::Analysis, QObject::tr("Analysis")},
-        {Activity::Other, QObject::tr("Other")}
+    struct ActivityOption {
+        Activity category;
+        QString label, toolTip;
+    };
+    const ActivityOption options[] = {
+        {Activity::Views, QObject::tr("Views"), QObject::tr("Opening and closing views.")},
+        {Activity::Data, QObject::tr("Data"), QObject::tr("Loading, assigning and removing datasets.")},
+        {Activity::Visualization, QObject::tr("Visualization"), QObject::tr("Changes to dimensions, colors and other visual settings.")},
+        {Activity::Navigation, QObject::tr("Navigation"), QObject::tr("Zooming, panning and resetting the view.")},
+        {Activity::Selection, QObject::tr("Selection"), QObject::tr("Selection changes and tool settings.")},
+        {Activity::Analysis, QObject::tr("Analysis"), QObject::tr("Analysis settings, runs and results.")},
+        {Activity::Other, QObject::tr("Other"), QObject::tr("Actions outside the listed categories.")}
     };
     QMap<Activity, QCheckBox*> activities;
     int i = 0;
-    for (const auto& [category, label] : labels) {
+    for (const auto& [category, label, toolTip] : options) {
         auto* box = new QCheckBox(label, content);
+        box->setToolTip(toolTip);
         box->setChecked(true);
         grid->addWidget(box, 3 + i / 2, i % 2 ? 2 : 0, 1, i % 2 ? 1 : 2);
         activities.insert(category, box);
         ++i;
     }
     auto* background = new QCheckBox(QObject::tr("Show background updates"), content);
-    background->setToolTip(QObject::tr("Include changes without a matching interaction and ambiguous updates."));
+    background->setToolTip(QObject::tr("Include updates with no clear user action."));
     grid->addWidget(background, 7, 0, 1, 3);
     auto* reset = new QPushButton(QObject::tr("Reset filters"), content);
+    reset->setToolTip(QObject::tr("Restore default filters and keep the search text."));
     auto* done = new QPushButton(QObject::tr("Done"), content);
+    done->setToolTip(QObject::tr("Close the panel. Filters apply immediately."));
     grid->addWidget(reset, 8, 0, 1, 2);
     grid->addWidget(done, 8, 2);
 
@@ -177,7 +196,7 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
                            criteria.excluded.size() == activities.size() ? Qt::Unchecked : Qt::PartiallyChecked);
         reset->setEnabled(criteria.active());
         button->setChecked(criteria.active());
-        QStringList summary{ QObject::tr("Filter history") };
+        QStringList summary{ QObject::tr("Filter by view, dataset or activity.") };
         if (views->currentIndex() > 0)
             summary << views->currentText();
         if (datasets->currentIndex() > 0)

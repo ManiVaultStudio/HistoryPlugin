@@ -1,10 +1,13 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QMap>
 #include <QPointer>
 #include <QWheelEvent>
 
 namespace history {
+
+using NamedIds = QMap<QString, QString>; // stable ID -> label at the time of the event
 
 // Only retain the context of a gesture, never key contents or pointer positions.
 struct Interaction
@@ -15,6 +18,9 @@ struct Interaction
     QString controlId;
     Kind kind = Kind::Other;
     QString dropTarget, datasets;
+    QString pluginId;
+    bool isView = false;
+    NamedIds dropped;
 
     static constexpr int settleMs = 400;
 };

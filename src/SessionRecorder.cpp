@@ -18,6 +18,7 @@
 #include <actions/OptionAction.h>
 #include <actions/OptionsAction.h>
 #include <actions/PixelSelectionAction.h>
+#include <actions/StringAction.h>
 #include <actions/ToggleAction.h>
 #include <actions/TriggerAction.h>
 #include <actions/WidgetActionViewWidget.h>
@@ -162,6 +163,52 @@ QString datasetLabel(const mv::Dataset<>& dataset)
     return dataset.isValid() ? dataset->getGuiName() : QObject::tr("None");
 }
 
+NamedIds datasetRef(const mv::Dataset<>& dataset)
+{
+    if (!dataset.isValid())
+        return {};
+    return {{ dataset->getId(), dataset->getGuiName() }};
+}
+
+WidgetAction* publicControl(WidgetAction* action)
+{
+    // Composite actions may link the wrapper, its individual controls, or both.
+    for (auto* step = action; step; step = step->getParent())
+        if (auto* shared = step->getPublicAction())
+            return shared;
+    return nullptr;
+}
+
+Context contextOf(Plugin* plugin, WidgetAction* action = nullptr)
+{
+    Context context{ plugin->getId(), plugin->getGuiName(), plugin->getType() == Type::VIEW };
+    if (context.isView)
+        context.activity = action ? Activity::Visualization : Activity::Views;
+    else if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
+        context.activity = Activity::Analysis;
+        for (const auto& input : analysis->getInputDatasets())
+            context.datasets.insert(datasetRef(input));
+        for (const auto& output : analysis->getOutputDatasets())
+            context.datasets.insert(datasetRef(output));
+    } else if (plugin->getType() == Type::LOADER || plugin->getType() == Type::WRITER ||
+               plugin->getType() == Type::TRANSFORMATION)
+        context.activity = Activity::Data;
+
+    if (auto* shared = publicControl(action))
+        context.publicActionId = shared->getId();
+    for (auto* step = action; step; step = step->getParent()) {
+        if (qobject_cast<NavigationAction*>(step)) {
+            context.activity = Activity::Navigation;
+            break;
+        }
+        if (qobject_cast<PixelSelectionAction*>(step)) {
+            context.activity = Activity::Selection;
+            break;
+        }
+    }
+    return context;
+}
+
 QString toggleLabel(bool checked)
 {
     return checked ? QObject::tr("On") : QObject::tr("Off");
@@ -236,13 +283,27 @@ bool SessionRecorder::recording() const
 Interaction SessionRecorder::recentInput(Plugin* owner, WidgetAction* control) const
 {
     auto* origin = dynamic_cast<Plugin*>(_gestures.owner());
-    if (!_gestures.recent() || !_attached.contains(origin))
+    if (!_gestures.recent() || !_gestures.owner())
         return {};
-    // Two views may have private actions linked to the same public parameter.
-    if (owner && owner != origin &&
-        (!control || !_sharedControl || control->getPublicAction() != _sharedControl.data()))
+    if (_attached.contains(origin) && (!owner || owner == origin))
+        return _gestures.input();
+
+    // A linked control can notify us before the initiating control. Match
+    // the actual public action, never a label, value or nearby timestamp.
+    auto* shared = publicControl(control);
+    if (!shared)
         return {};
-    return _gestures.input();
+    if (_sharedControl) {
+        for (auto* step = shared; step; step = step->getParent())
+            if (step == _sharedControl)
+                return _gestures.input();
+    } else if (_attached.contains(origin) && _gestures.input().controlId.isEmpty()) {
+        // A wheel or drag on the canvas may manipulate a linked control.
+        for (auto* peer : shared->getConnectedActions())
+            if (_controls.contains(peer) && ownerOf(peer) == origin)
+                return _gestures.input();
+    }
+    return {};
 }
 
 bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
@@ -255,13 +316,9 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
 
     if (!_gestures.accepts(receiver, event))
         return false;
-    if (!recording()) {
-        _gestures.reset();
-        return false;
-    }
-
     Plugin* owner = nullptr;
     WidgetAction* control = nullptr;
+    WidgetAction* shared = nullptr;
     auto* origin = receiver;
     // A search completion popup lives outside its picker in the QObject tree.
     if (auto* popup = QApplication::activePopupWidget(); popup && receiver->isWidgetType() &&
@@ -284,18 +341,38 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
             owner = ownerOf(control);
             break;
         }
+        // A public action can also be edited directly outside any view.
+        if (candidate) {
+            for (auto* peer : candidate->getConnectedActions())
+                if (_controls.contains(peer)) {
+                    shared = candidate;
+                    break;
+                }
+            if (shared)
+                break;
+        }
         if ((owner = _views.value(object)))
             break;
     }
 
-    if (!_attached.contains(owner)) {
+    if (_attached.contains(owner) && owner->getType() == Type::VIEW)
+        _history.setActiveView(owner->getId(), owner->getGuiName());
+    if (!recording() || (!shared && !_attached.contains(owner))) {
+        // A paused drop can replace an assignment without observable effects.
+        // Forget that view's inferred slots, keeping live picker bindings.
+        if (type == QEvent::Drop && _history.isPaused() && _attached.contains(owner))
+            _history.forgetDrops(owner->getId());
         _gestures.reset();
         return false;
     }
 
-    auto& input = _gestures.advance(receiver, event, owner, owner->getGuiName(),
-                                   control ? control->getId() : QString{}, qobject_cast<TriggerAction*>(control));
-    _sharedControl = control ? control->getPublicAction() : nullptr;
+    auto& input = _gestures.advance(receiver, event, shared ? static_cast<QObject*>(shared) : owner,
+                                   owner ? owner->getGuiName() : QString{},
+                                   control ? control->getId() : shared ? shared->getId() : QString{},
+                                   qobject_cast<TriggerAction*>(control));
+    input.pluginId = owner ? owner->getId() : QString{};
+    input.isView = owner && owner->getType() == Type::VIEW;
+    _sharedControl = shared ? shared : publicControl(control);
     if (type != QEvent::Drop)
         return false;
 
@@ -304,9 +381,12 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
     if (!data)
         return false;
     QStringList names;
-    for (const auto& dataset : data->getDatasetsRef())
-        if (dataset.isValid())
+    for (const auto& dataset : data->getDatasetsRef()) {
+        if (dataset.isValid()) {
             names << dataset->getGuiName();
+            input.dropped.insert(datasetRef(dataset));
+        }
+    }
     if (names.isEmpty())
         return false;
 
@@ -329,6 +409,17 @@ void SessionRecorder::start()
     using namespace mv;
 
     qApp->installEventFilter(this);
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* current) {
+        if (_shuttingDown)
+            return;
+        // Keep the last ordinary view when focus moves to History or a menu.
+        for (auto* widget = current; widget; widget = widget->parentWidget()) {
+            if (auto* view = _views.value(widget)) {
+                _history.setActiveView(view->getId(), view->getGuiName());
+                break;
+            }
+        }
+    });
     const auto resetInput = [this] {
         _gestures.reset();
         _sharedControl.clear();
@@ -348,14 +439,15 @@ void SessionRecorder::start()
     });
     connect(&projects(), &AbstractProjectManager::projectCreated, this, [this] {
         _creatingProject = false;
-        _history.clearHistory();
+        _history.resetProject();
     });
     connect(&projects(), &AbstractProjectManager::projectOpened, this, [this] {
-        _history.clearHistory();
+        _history.resetProject();
     });
     connect(&projects(), &AbstractProjectManager::projectImported, this, [this] {
         if (recording())
-            _history.addEvent("file-import", tr("Project data imported"), tr("Current project"));
+            _history.addEvent("file-import", tr("Project data imported"), tr("Current project"), {},
+                              { {}, {}, false, Activity::Data });
     });
 
     connect(&plugins(), &AbstractPluginManager::pluginAdded, this, [this](Plugin* plugin) {
@@ -367,6 +459,8 @@ void SessionRecorder::start()
         if (auto* view = dynamic_cast<mv::plugin::ViewPlugin*>(plugin))
             _views.remove(&view->getWidget());
         pluginChanged(plugin, false);
+        if (plugin->getType() == Type::VIEW)
+            _history.forgetView(plugin->getId());
     });
 
     // DataManager emits once per addition. Some loaders also broadcast DatasetAdded
@@ -382,15 +476,18 @@ void SessionRecorder::start()
         QStringList details{ tr("Type · %1").arg(dataset->getDataType().getTypeString()) };
         if (parent.isValid())
             details << tr("Parent · %1").arg(parent->getGuiName());
-        _history.addEvent("database", tr("Dataset added"), dataset->getGuiName(), details);
+        Context context{ {}, {}, false, Activity::Data, datasetRef(dataset) };
+        context.datasets.insert(datasetRef(parent));
+        _history.addEvent("database", tr("Dataset added"), dataset->getGuiName(), details, context);
     });
     connect(&mv::data(), &AbstractDataManager::datasetAboutToBeRemoved, this, [this](const Dataset<>& dataset) {
         if (!dataset.isValid())
             return;
-        _history.forgetSelection(dataset->getId());
         if (recording())
             _history.addEvent("trash", tr("Dataset removed"), dataset->getGuiName(),
-                              { tr("Type · %1").arg(dataset->getDataType().getTypeString()) });
+                              { tr("Type · %1").arg(dataset->getDataType().getTypeString()) },
+                              { {}, {}, false, Activity::Data, datasetRef(dataset) });
+        _history.forgetDataset(dataset->getId());
     });
 
     _selectionListener = std::make_unique<EventListener>();
@@ -431,8 +528,15 @@ void SessionRecorder::attach(Plugin* plugin)
     // pluginAdded runs after init() but before a caller can immediately loadData().
     // Attach existing controls now so the first dataset assignment is observable.
     _attached.insert(plugin);
-    if (auto* view = dynamic_cast<mv::plugin::ViewPlugin*>(plugin))
+    if (auto* view = dynamic_cast<mv::plugin::ViewPlugin*>(plugin)) {
         _views.insert(&view->getWidget(), plugin);
+        _history.nameView(view->getId(), view->getGuiName());
+        connect(&view->getGuiNameAction(), &StringAction::stringChanged, this,
+                [this, owner = QPointer<Plugin>(view)](const QString& name) {
+            if (_attached.contains(owner))
+                _history.nameView(owner->getId(), name);
+        });
+    }
     if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
         for (const auto& output : analysis->getOutputDatasets())
             if (output.isValid())
@@ -460,7 +564,9 @@ void SessionRecorder::observeTask(mv::DatasetImpl* dataset)
             return;
         auto details = runDetails(analysis);
         details.prepend(tr("Analysis · %1").arg(analysis->getGuiName()));
-        _history.beginRun(id, analysis->getKind(), output->getGuiName(), details, alreadyRunning);
+        auto context = contextOf(analysis);
+        context.datasets.insert(output->getId(), output->getGuiName());
+        _history.beginRun(id, analysis->getKind(), output->getGuiName(), details, alreadyRunning, context);
     };
 
     if (task.isRunning() || task.isRunningIndeterminate())
@@ -511,7 +617,7 @@ void SessionRecorder::pluginChanged(Plugin* plugin, bool added)
         if (added)
             _history.openView(plugin->getId(), plugin->getGuiName());
         else
-            _history.addEvent("eye-slash", tr("Closed view"), plugin->getGuiName());
+            _history.addEvent("eye-slash", tr("Closed view"), plugin->getGuiName(), {}, contextOf(plugin));
     } else if (added) {
         QStringList details;
         if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
@@ -524,7 +630,7 @@ void SessionRecorder::pluginChanged(Plugin* plugin, bool added)
         }
         // A plugin being instantiated does not imply a successful computation.
         _history.addEvent("puzzle-piece", tr("Opened %1").arg(plugin->getGuiName()),
-                          mv::plugin::getPluginTypeName(plugin->getType()), details);
+                          mv::plugin::getPluginTypeName(plugin->getType()), details, contextOf(plugin));
     }
 }
 
@@ -549,17 +655,43 @@ void SessionRecorder::observe(WidgetAction* action)
             const QString current = format(value);
             if (recording() && current != previous) {
                 const auto input = recentInput(owner, control);
-                if (control->isEnabled() || input.controlId == control->getId() || setting == Setting::Dataset ||
+                if (control->isEnabled() || input.controlId == control->getId() || control->isConnected() ||
                     setting == Setting::Zoom || setting == Setting::Viewport)
                     _history.addChange(control->getId(), settingTitle(control), actionSource(control, owner),
-                                       previous, current, input, owner->getId(), setting);
+                                       previous, current, input, contextOf(owner, control), setting);
             }
             previous = current;
         });
     };
 
     if (auto* picker = qobject_cast<DatasetPickerAction*>(action)) {
-        watch(picker, &DatasetPickerAction::currentDatasetChanged, datasetLabel, picker->getCurrentDataset());
+        const auto initial = datasetRef(picker->getCurrentDataset());
+        if (plugin->getType() == Type::VIEW) {
+            _history.bindPicker(plugin->getId(), picker->getId(), initial);
+            connect(picker, &QObject::destroyed, this, [this, owner = QPointer<Plugin>(plugin), id = picker->getId()] {
+                if (_attached.contains(owner))
+                    _history.bindPicker(owner->getId(), id, {});
+            });
+        }
+        connect(picker, &DatasetPickerAction::currentDatasetChanged, this,
+                [this, owner = QPointer<Plugin>(plugin), control = QPointer<WidgetAction>(picker),
+                 previous = initial](const mv::Dataset<>& dataset) mutable {
+            if (!control || !_attached.contains(owner))
+                return;
+            const auto next = datasetRef(dataset);
+            if (recording() && previous.keys() != next.keys()) {
+                auto context = contextOf(owner, control);
+                context.datasets.insert(previous);
+                context.datasets.insert(next);
+                _history.addChange(control->getId(), settingTitle(control), actionSource(control, owner),
+                                   previous.isEmpty() ? tr("None") : previous.first(), datasetLabel(dataset),
+                                   recentInput(owner, control), context, Setting::Dataset,
+                                   previous.isEmpty() ? QString{} : previous.firstKey(), dataset.getDatasetId());
+            }
+            if (owner->getType() == Type::VIEW)
+                _history.bindPicker(owner->getId(), control->getId(), next);
+            previous = next;
+        });
     } else if (auto* decimal = qobject_cast<DecimalAction*>(action)) {
         watch(decimal, &DecimalAction::valueChanged, numberLabel, decimal->getValue());
     } else if (auto* integer = qobject_cast<IntegralAction*>(action)) {
@@ -595,7 +727,8 @@ void SessionRecorder::observe(WidgetAction* action)
                         return;
                 }
             }
-            _history.addCommand(control->getId(), title, actionSource(control, owner), recentInput(owner, control));
+            _history.addCommand(control->getId(), title, actionSource(control, owner), recentInput(owner, control),
+                                contextOf(owner, control));
         });
     } else if (action->metaObject()->indexOfSignal("selectionChanged()") >= 0) {
         // Custom actions (e.g. ordered gene lists) may expose only this signal.
@@ -609,7 +742,8 @@ void SessionRecorder::customSelectionChanged()
     if (!recording() || !action)
         return;
     if (auto* plugin = ownerOf(action); _attached.contains(plugin))
-        _history.addCommand(action->getId(), tr("%1 changed").arg(action->text()), actionSource(action, plugin), recentInput(plugin));
+        _history.addCommand(action->getId(), tr("%1 changed").arg(action->text()), actionSource(action, plugin),
+                            recentInput(plugin, action), contextOf(plugin, action));
 }
 
 } // namespace history

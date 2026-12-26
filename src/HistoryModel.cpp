@@ -20,6 +20,16 @@ QString elapsedText(qint64 milliseconds)
 
 } // namespace
 
+void Record::include(const Context& context)
+{
+    if (!context.pluginId.isEmpty()) {
+        plugins.insert(context.pluginId, context.name);
+        if (context.isView)
+            views.insert(context.pluginId, context.name);
+    }
+    datasets.insert(context.datasets);
+}
+
 HistoryModel::HistoryModel()
 {
     _timer.setSingleShot(true);
@@ -44,6 +54,65 @@ void HistoryModel::setPaused(bool paused)
     emit pausedChanged(paused);
 }
 
+void HistoryModel::setActiveView(const QString& id, const QString& name)
+{
+    if (_activeViewId == id && _activeViewName == name)
+        return;
+    _activeViewId = id;
+    _activeViewName = name;
+    emit activeViewChanged();
+}
+
+void HistoryModel::nameView(const QString& id, const QString& name)
+{
+    _viewData[id].name = name;
+    if (_activeViewId == id)
+        setActiveView(id, name);
+}
+
+void HistoryModel::bindPicker(const QString& viewId, const QString& pickerId, const NamedIds& datasets)
+{
+    auto& view = _viewData[viewId];
+    if (datasets.isEmpty())
+        view.pickers.remove(pickerId);
+    else
+        view.pickers.insert(pickerId, datasets);
+}
+
+void HistoryModel::forgetDrops(const QString& viewId)
+{
+    auto it = _viewData.find(viewId);
+    if (it != _viewData.end())
+        it->drops.clear();
+}
+
+void HistoryModel::forgetView(const QString& viewId)
+{
+    _viewData.remove(viewId);
+    if (_activeViewId == viewId)
+        setActiveView({}, {});
+}
+
+void HistoryModel::forgetDataset(const QString& datasetId)
+{
+    _nonEmptySelections.remove(datasetId);
+    for (auto& view : _viewData) {
+        for (auto& ids : view.pickers)
+            ids.remove(datasetId);
+        for (auto& ids : view.drops)
+            ids.remove(datasetId);
+    }
+}
+
+void HistoryModel::resetProject()
+{
+    // The host can already have populated the new project's pickers.
+    for (auto& view : _viewData)
+        view.drops.clear();
+    setActiveView({}, {});
+    clearHistory();
+}
+
 void HistoryModel::clearHistory()
 {
     _timer.stop();
@@ -63,17 +132,22 @@ void HistoryModel::openView(const QString& pluginId, const QString& name)
     // A caller can load data immediately after pluginAdded. Only unprompted
     // settings from this instance belong to the initial view entry.
     flush();
-    prepare("settings/" + pluginId, {}).openedView = name;
+    nameView(pluginId, name);
+    prepare("settings/" + pluginId, {}).openedView = { pluginId, name, true, Activity::Views };
 }
 
 void HistoryModel::addEvent(const QString& icon, const QString& title, const QString& subtitle,
-                            const QStringList& details)
+                            const QStringList& details, const Context& context)
 {
     if (_paused)
         return;
 
     flush();
-    appendEntry(icon, title, subtitle, details);
+    Record record;
+    record.activity = context.activity;
+    record.include(context);
+    associate(record);
+    appendEntry(icon, title, subtitle, details, record);
 }
 
 HistoryModel::Pending& HistoryModel::prepare(const QString& key, const Interaction& input)
@@ -98,21 +172,27 @@ HistoryModel::Pending& HistoryModel::prepare(const QString& key, const Interacti
 
 void HistoryModel::addChange(const QString& key, const QString& title, const QString& source,
                              const QString& before, const QString& after, const Interaction& input,
-                             const QString& pluginId, Setting setting)
+                             const Context& context, Setting setting, const QString& beforeId, const QString& afterId)
 {
-    if (_paused || key.isEmpty() || before == after)
+    if (_paused || key.isEmpty() || (before == after && beforeId == afterId))
         return;
 
     // Loading data often initializes many controls in one view. Keep the
     // individual deltas, but show one summary per instance for that burst.
-    auto& changes = prepare(input.sequence || pluginId.isEmpty() ? key : "settings/" + pluginId, input).changes;
+    QString group = context.pluginId.isEmpty() ? key : "settings/" + context.pluginId;
+    if (!context.publicActionId.isEmpty() && _updates.openedView.pluginId != context.pluginId)
+        group = "linked/" + context.publicActionId;
+    auto& changes = prepare(group, input).changes;
     const auto found = std::find_if(changes.begin(), changes.end(), [&key](const Change& change) {
         return change.key == key;
     });
     if (found == changes.end())
-        changes.append(Change{key, title, source, before, after, setting});
-    else
+        changes.append(Change{key, title, source, before, after, setting, context, beforeId, afterId});
+    else {
         found->after = after;
+        found->afterId = afterId;
+        found->context.datasets.insert(context.datasets);
+    }
 }
 
 void HistoryModel::addSelection(const QString& datasetId, const QString& name, const QString& type,
@@ -131,14 +211,14 @@ void HistoryModel::addSelection(const QString& datasetId, const QString& name, c
 }
 
 void HistoryModel::addCommand(const QString& key, const QString& title, const QString& source,
-                              const Interaction& input)
+                              const Interaction& input, const Context& context)
 {
     if (_paused)
         return;
 
-    auto& commands = prepare(key, input).commands;
+    auto& commands = prepare(context.publicActionId.isEmpty() ? key : "linked/" + context.publicActionId, input).commands;
     if (std::none_of(commands.cbegin(), commands.cend(), [&key](const Command& item) { return item.key == key; })) {
-        const Command command{ key, title, source };
+        const Command command{ key, title, source, context };
         if (input.controlId == key)
             commands.prepend(command);
         else
@@ -154,14 +234,74 @@ void HistoryModel::flush()
     commit(std::exchange(_updates, Pending{}));
 }
 
+void HistoryModel::associate(Record& record)
+{
+    const auto& input = record.input;
+    if (!input.pluginId.isEmpty()) {
+        record.plugins.insert(input.pluginId, input.plugin);
+        if (input.isView)
+            record.views.insert(input.pluginId, input.plugin);
+    }
+
+    record.datasets.insert(input.dropped);
+    if (input.isView && !input.dropTarget.isEmpty() && !input.dropped.isEmpty()) {
+        // A named drop slot is replaced by the next successful drop there.
+        // If a real picker changed, its live value is the stronger evidence.
+        auto& view = _viewData[input.pluginId];
+        view.name = input.plugin;
+        const bool picked = std::any_of(record.changes.cbegin(), record.changes.cend(), [&](const Change& change) {
+            return change.setting == Setting::Dataset && change.context.pluginId == input.pluginId &&
+                   input.dropped.contains(change.afterId);
+        });
+        if (picked)
+            view.drops.remove(input.dropTarget);
+        else
+            view.drops.insert(input.dropTarget, input.dropped);
+    }
+
+    // Selection events carry the IDs of all datasets notified by Core. Only
+    // associate views known to use those IDs. Sharing a dataset alone does
+    // not make an unrelated control edit a shared interaction.
+    const bool useViewData = record.selections.isEmpty() && record.activity != Activity::Data;
+    for (auto it = _viewData.cbegin(); it != _viewData.cend(); ++it) {
+        if (record.selections.isEmpty() && !record.views.contains(it.key()))
+            continue;
+        const auto inspect = [&](const auto& bindings) {
+            for (const auto& ids : bindings) {
+                if (useViewData)
+                    record.datasets.insert(ids);
+                for (auto id = ids.cbegin(); id != ids.cend(); ++id)
+                    if (record.selections.contains(id.key()))
+                        record.views.insert(it.key(), it->name);
+            }
+        };
+        inspect(it->pickers);
+        inspect(it->drops);
+    }
+}
+
 void HistoryModel::commit(Pending batch)
 {
     auto& changes = batch.changes;
-    changes.removeIf([](const Change& change) { return change.before == change.after; });
+    changes.removeIf([](const Change& change) { return change.before == change.after && change.beforeId == change.afterId; });
     const auto& input = batch.input;
     const auto& selections = batch.selections;
-    if (batch.openedView.isEmpty() && changes.isEmpty() && selections.isEmpty() && batch.commands.isEmpty())
+    const bool opened = !batch.openedView.pluginId.isEmpty();
+    if (!opened && changes.isEmpty() && selections.isEmpty() && batch.commands.isEmpty())
         return;
+
+    Record record;
+    record.input = input;
+    record.changes = changes;
+    record.commands = batch.commands;
+    record.selections = selections;
+    record.include(batch.openedView);
+    for (const auto& change : std::as_const(changes))
+        record.include(change.context);
+    for (const auto& command : std::as_const(batch.commands))
+        record.include(command.context);
+    for (auto it = selections.cbegin(); it != selections.cend(); ++it)
+        record.datasets.insert(it.key(), it->name);
 
     // Resolve the headline after all effects arrive. A dataset drop can reset
     // a viewport and several pickers before the data source itself changes.
@@ -170,6 +310,11 @@ void HistoryModel::commit(Pending batch)
         return it == changes.cend() ? nullptr : &*it;
     };
     const auto direct = findChange([&](const Change& change) { return change.key == input.controlId; });
+    // An edit made in a shared parameter panel has no initiating view. Its
+    // public action ID is the same on each observed private copy.
+    const auto shared = findChange([&](const Change& change) {
+        return input.sequence && !input.controlId.isEmpty() && change.context.publicActionId == input.controlId;
+    });
     const auto zoom = findChange([](const Change& change) { return change.setting == Setting::Zoom; });
     const auto tool = findChange([](const Change& change) { return change.setting == Setting::Tool; });
     const auto viewport = findChange([](const Change& change) { return change.setting == Setting::Viewport; });
@@ -178,22 +323,26 @@ void HistoryModel::commit(Pending batch)
     const bool directCommand = !batch.commands.isEmpty() && batch.commands.first().key == input.controlId;
     const bool cleared = !selections.isEmpty() && std::all_of(selections.cbegin(), selections.cend(),
         [](const Selection& selection) { return selection.count == 0; });
-    bool background = !input.sequence && batch.openedView.isEmpty();
+    bool background = !input.sequence && !opened;
     QString icon, title, subtitle;
     QStringList details;
     const Change* main = nullptr;
-    if (!batch.openedView.isEmpty()) {
+    if (opened) {
+        record.activity = Activity::Views;
         icon = "eye";
         title = tr("Opened view");
-        subtitle = batch.openedView;
+        subtitle = batch.openedView.name;
     } else if (input.kind == Interaction::Kind::Drop) {
+        record.activity = Activity::Data;
         icon = "database";
         title = input.dropTarget.isEmpty() ? tr("Dropped dataset") : tr("Drop · %1").arg(input.dropTarget);
         subtitle = tr("%1 · %2").arg(input.datasets, input.plugin);
-    } else if (direct) {
-        main = direct;
+    } else if (direct || shared) {
+        main = direct ? direct : shared;
     } else if (!batch.commands.isEmpty() && !cleared && (directCommand || selections.isEmpty())) {
         const auto command = batch.commands.takeFirst();
+        record.actionId = command.key;
+        record.activity = command.context.activity;
         icon = "bolt";
         title = command.title;
         subtitle = command.source;
@@ -202,10 +351,14 @@ void HistoryModel::commit(Pending batch)
     } else if ((wheel || drag) && zoom) {
         main = zoom;
     } else if (drag && viewport && selections.isEmpty()) {
+        record.activity = Activity::Navigation;
         icon = "arrows-up-down-left-right";
         title = tr("Panned view");
         subtitle = input.plugin;
     } else if (!selections.isEmpty()) {
+        record.activity = Activity::Selection;
+        if (directCommand)
+            record.actionId = input.controlId;
         icon = "arrow-pointer";
         if (selections.size() == 1) {
             const auto& selection = selections.first();
@@ -228,6 +381,12 @@ void HistoryModel::commit(Pending batch)
             for (const auto& change : std::as_const(changes)) {
                 if (change.setting != Setting::Dataset && change.setting != Setting::Choice)
                     continue;
+                if (main && !change.context.publicActionId.isEmpty() &&
+                    main->context.publicActionId == change.context.publicActionId) {
+                    if (change.context.pluginId == input.pluginId)
+                        main = &change;
+                    continue;
+                }
                 if (main) {
                     main = nullptr;
                     break;
@@ -236,6 +395,10 @@ void HistoryModel::commit(Pending batch)
             }
         }
         if (!main) {
+            record.activity = changes.constFirst().context.activity;
+            for (const auto& change : std::as_const(changes))
+                if (change.context.activity != record.activity)
+                    record.activity = Activity::Other;
             icon = "sliders";
             background = !wheel && !drag;
             title = wheel ? tr("Wheel adjustment") : drag ? tr("Drag adjustment") :
@@ -245,22 +408,36 @@ void HistoryModel::commit(Pending batch)
     }
 
     if (main) {
+        const bool sharedEdit = !direct && main == shared;
+        record.actionId = sharedEdit ? input.controlId : main->key;
+        record.activity = main->context.activity;
+        switch (main->setting) {
+            case Setting::Zoom:
+            case Setting::Viewport: record.activity = Activity::Navigation; break;
+            case Setting::Dataset: record.activity = Activity::Data; break;
+            case Setting::Tool: record.activity = Activity::Selection; break;
+            default: break;
+        }
         if (main == zoom && (wheel || drag || direct)) {
             icon = "magnifying-glass";
             title = tr("Zoomed");
             subtitle = tr("%1% → %2%").arg(main->before, main->after);
         } else {
             icon = "sliders";
-            title = direct || (wheel && main == tool) ? tr("Changed %1").arg(main->title)
-                                                     : tr("%1 updated").arg(main->title);
+            title = direct || sharedEdit || (wheel && main == tool) ? tr("Changed %1").arg(main->title)
+                                                                   : tr("%1 updated").arg(main->title);
             subtitle = tr("%1 → %2").arg(main->before, main->after);
         }
-        subtitle += tr(" · %1").arg(main->source.section(" / ", 0, 0));
+        if (sharedEdit && record.views.size() > 1)
+            subtitle += tr(" · %1 linked views").arg(record.views.size());
+        else
+            subtitle += tr(" · %1").arg(main->source.section(" / ", 0, 0));
         details << main->source << tr("Previous value · %1").arg(main->before) << tr("New value · %1").arg(main->after);
     }
     if (background && !input.sequence)
         details << tr("No matching input observed");
-    else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other)
+    else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other &&
+             record.views.size() <= 1)
         details << tr("Recent input · %1").arg(input.plugin);
 
     for (const auto& command : std::as_const(batch.commands))
@@ -273,11 +450,21 @@ void HistoryModel::commit(Pending batch)
         const auto count = selection.count == 0 ? tr("Cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
         details << tr("%1 (%2) · %3").arg(selection.name, selection.type, count);
     }
-    appendEntry(icon, title, subtitle, details, background);
+    record.background = background;
+    associate(record);
+    if (record.views.size() > 1) {
+        auto related = record.views;
+        if (input.isView) {
+            details << tr("Input in · %1").arg(input.plugin);
+            related.remove(input.pluginId);
+        }
+        details << tr("Related views · %1").arg(related.values().join(", "));
+    }
+    appendEntry(icon, title, subtitle, details, record);
 }
 
 void HistoryModel::beginRun(const QString& id, const QString& name, const QString& output,
-                            const QStringList& details, bool alreadyRunning)
+                            const QStringList& details, bool alreadyRunning, const Context& context)
 {
     if (_paused || _runs.contains(id))
         return;
@@ -291,7 +478,11 @@ void HistoryModel::beginRun(const QString& id, const QString& name, const QStrin
         run.details << tr("Start time unavailable");
     else
         run.elapsed.start();
-    auto* entry = appendEntry("play", tr("Running %1").arg(name), output, run.details);
+    Record record;
+    record.activity = Activity::Analysis;
+    record.actionId = id;
+    record.include(context);
+    auto* entry = appendEntry("play", tr("Running %1").arg(name), output, run.details, record);
     run.index = indexFromItem(entry);
     _runs.insert(id, run);
 }
@@ -341,12 +532,15 @@ void HistoryModel::finishRun(const QString& id, Outcome outcome, const QString& 
 }
 
 QStandardItem* HistoryModel::appendEntry(const QString& icon, const QString& title,
-                                        const QString& subtitle, const QStringList& details, bool background)
+                                        const QString& subtitle, const QStringList& details, Record record)
 {
+    record.id = _nextId++;
+    record.timestamp = QDateTime::currentDateTime();
     auto* entry = new QStandardItem();
     entry->setEditable(false);
-    entry->setData(background, Background);
-    entry->setData(QTime::currentTime().toString("HH:mm:ss"), Time);
+    entry->setData(QVariant::fromValue(record), Entry);
+    entry->setData(record.background, Background);
+    entry->setData(record.timestamp.toString("HH:mm:ss"), Time);
     setEntry(entry, icon, title, subtitle, details);
     if (rowCount() >= maximumEntries)
         removeRow(0);
@@ -362,7 +556,8 @@ void HistoryModel::setEntry(QStandardItem* entry, const QString& icon, const QSt
     entry->setText(title);
     entry->setData(subtitle, Subtitle);
     entry->setData(icon, IconName);
-    entry->setData(text, SearchText);
+    const auto record = entry->data(Entry).value<Record>();
+    entry->setData(QStringList{ text, record.views.values().join('\n'), record.datasets.values().join('\n') }.join('\n'), SearchText);
     entry->setData(text, Qt::AccessibleTextRole);
     entry->setToolTip("<qt>" + text.toHtmlEscaped().replace('\n', "<br>") + "</qt>");
 

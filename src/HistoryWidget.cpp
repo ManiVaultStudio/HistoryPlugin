@@ -3,11 +3,15 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QGridLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStackedWidget>
@@ -15,21 +19,35 @@
 #include <QToolButton>
 #include <QTreeView>
 #include <QVBoxLayout>
+#include <QWidgetAction>
+
+#include <algorithm>
+#include <functional>
 
 namespace history {
 namespace {
+
+struct Criteria {
+    QString view, dataset;
+    QSet<Activity> excluded;
+    bool background = false;
+    bool follow = false;
+
+    bool active() const { return follow || !view.isEmpty() || !dataset.isEmpty() || !excluded.isEmpty() || background; }
+};
 
 class HistoryFilter final : public QSortFilterProxyModel
 {
 public:
     using QSortFilterProxyModel::QSortFilterProxyModel;
 
-    void showBackground(bool show)
+    bool active() const { return _criteria.active(); }
+    void apply(const Criteria& criteria)
     {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
         beginFilterChange();
 #endif
-        _showBackground = show;
+        _criteria = criteria;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
         endFilterChange(Direction::Rows);
 #else
@@ -40,15 +58,184 @@ public:
 protected:
     bool filterAcceptsRow(int row, const QModelIndex& parent) const override
     {
-        if (!parent.isValid() && !_showBackground &&
-            sourceModel()->index(row, 0).data(HistoryModel::Background).toBool())
-            return false;
+        if (!parent.isValid()) {
+            const auto entry = sourceModel()->index(row, 0).data(HistoryModel::Entry).value<Record>();
+            if ((!_criteria.background && entry.background) || _criteria.excluded.contains(entry.activity) ||
+                (!_criteria.view.isEmpty() && !entry.views.contains(_criteria.view)) ||
+                (!_criteria.dataset.isEmpty() && !entry.datasets.contains(_criteria.dataset)))
+                return false;
+        }
         return QSortFilterProxyModel::filterAcceptsRow(row, parent);
     }
 
 private:
-    bool _showBackground = false;
+    Criteria _criteria;
 };
+
+// Build choices from retained entries, including closed views and removed
+// datasets. Resolve names only for display. Selection always uses the ID.
+void fillChoices(QComboBox* box, const NamedIds& names, int fixedRows)
+{
+    const QSignalBlocker blocker(box);
+    const auto oldId = box->currentData().toString();
+    const auto oldText = box->currentText();
+    const int oldIndex = box->currentIndex();
+    while (box->count() > fixedRows)
+        box->removeItem(box->count() - 1);
+    auto ids = names.keys();
+    std::sort(ids.begin(), ids.end(), [&](const QString& a, const QString& b) {
+        const auto order = QString::localeAwareCompare(names.value(a), names.value(b));
+        return order == 0 ? a < b : order < 0;
+    });
+    QHash<QString, int> counts, prefixes;
+    for (const auto& id : ids) {
+        ++counts[names.value(id)];
+        ++prefixes[id.left(8)];
+    }
+    for (const auto& id : ids) {
+        const auto name = names.value(id);
+        const auto suffix = prefixes.value(id.left(8)) > 1 ? id : id.left(8);
+        const auto label = counts.value(name) > 1 ? QString("%1 · %2").arg(name, suffix) : name;
+        box->addItem(label, id);
+        box->setItemData(box->count() - 1, name + "\n" + id, Qt::ToolTipRole);
+    }
+    if (oldIndex < fixedRows)
+        box->setCurrentIndex(qMax(0, oldIndex));
+    else {
+        // A selected entry may just have aged out of the history.
+        if (!names.contains(oldId))
+            box->addItem(oldText, oldId);
+        box->setCurrentIndex(box->findData(oldId));
+    }
+}
+
+void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* filter,
+                    const std::function<void()>& refresh)
+{
+    auto* menu = new QMenu(button);
+    auto* content = new QWidget(menu);
+    auto* action = new QWidgetAction(menu);
+    action->setDefaultWidget(content);
+    menu->addAction(action);
+    auto* grid = new QGridLayout(content);
+    grid->setContentsMargins(12, 10, 12, 10);
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(7);
+    auto* views = new QComboBox(content);
+    auto* datasets = new QComboBox(content);
+    views->setAccessibleName(QObject::tr("View"));
+    datasets->setAccessibleName(QObject::tr("Dataset"));
+    views->addItem(QObject::tr("All views"));
+    views->addItem(QObject::tr("Follow active view"));
+    views->setToolTip(QObject::tr("Includes related views for synchronized controls and shared selections."));
+    datasets->addItem(QObject::tr("All datasets"));
+    for (auto* box : { views, datasets }) {
+        box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        box->setMinimumContentsLength(16);
+    }
+    grid->addWidget(new QLabel(QObject::tr("View"), content), 0, 0);
+    grid->addWidget(views, 0, 1, 1, 2);
+    grid->addWidget(new QLabel(QObject::tr("Dataset"), content), 1, 0);
+    grid->addWidget(datasets, 1, 1, 1, 2);
+
+    auto* all = new QCheckBox(QObject::tr("All activities"), content);
+    all->setChecked(true);
+    grid->addWidget(all, 2, 0, 1, 3);
+    const QList<QPair<Activity, QString>> labels{
+        {Activity::Views, QObject::tr("Views")}, {Activity::Data, QObject::tr("Data")},
+        {Activity::Visualization, QObject::tr("Visualization")}, {Activity::Navigation, QObject::tr("Navigation")},
+        {Activity::Selection, QObject::tr("Selection")}, {Activity::Analysis, QObject::tr("Analysis")},
+        {Activity::Other, QObject::tr("Other")}
+    };
+    QMap<Activity, QCheckBox*> activities;
+    int i = 0;
+    for (const auto& [category, label] : labels) {
+        auto* box = new QCheckBox(label, content);
+        box->setChecked(true);
+        grid->addWidget(box, 3 + i / 2, i % 2 ? 2 : 0, 1, i % 2 ? 1 : 2);
+        activities.insert(category, box);
+        ++i;
+    }
+    auto* background = new QCheckBox(QObject::tr("Show background updates"), content);
+    background->setToolTip(QObject::tr("Include changes without a matching interaction and ambiguous updates."));
+    grid->addWidget(background, 7, 0, 1, 3);
+    auto* reset = new QPushButton(QObject::tr("Reset filters"), content);
+    auto* done = new QPushButton(QObject::tr("Done"), content);
+    grid->addWidget(reset, 8, 0, 1, 2);
+    grid->addWidget(done, 8, 2);
+
+    const auto apply = [=, &history] {
+        Criteria criteria;
+        criteria.follow = views->currentIndex() == 1;
+        criteria.view = criteria.follow ? history.activeViewId() : views->currentData().toString();
+        criteria.dataset = datasets->currentData().toString();
+        criteria.background = background->isChecked();
+        for (auto it = activities.cbegin(); it != activities.cend(); ++it)
+            if (!it.value()->isChecked())
+                criteria.excluded.insert(it.key());
+        all->setCheckState(criteria.excluded.isEmpty() ? Qt::Checked :
+                           criteria.excluded.size() == activities.size() ? Qt::Unchecked : Qt::PartiallyChecked);
+        reset->setEnabled(criteria.active());
+        button->setChecked(criteria.active());
+        QStringList summary{ QObject::tr("Filter history") };
+        if (views->currentIndex() > 0)
+            summary << views->currentText();
+        if (datasets->currentIndex() > 0)
+            summary << datasets->currentText();
+        if (!criteria.excluded.isEmpty())
+            summary << QObject::tr("Hidden categories · %1").arg(criteria.excluded.size());
+        if (criteria.background)
+            summary << background->text();
+        button->setToolTip(summary.join('\n'));
+        filter->apply(criteria);
+        refresh();
+    };
+    const auto follow = [=, &history] {
+        views->setItemText(1, history.activeViewId().isEmpty() ? QObject::tr("Follow active view") :
+                           QObject::tr("Follow · %1").arg(history.activeViewName()));
+        if (views->currentIndex() == 1)
+            apply();
+    };
+    const auto clear = [=] {
+        views->setCurrentIndex(0);
+        datasets->setCurrentIndex(0);
+        for (auto* box : activities)
+            box->setChecked(true);
+        background->setChecked(false);
+        apply();
+    };
+    QObject::connect(&history, &HistoryModel::activeViewChanged, menu, follow);
+    QObject::connect(&history, &HistoryModel::modelReset, menu, clear);
+    QObject::connect(views, &QComboBox::activated, menu, apply);
+    QObject::connect(datasets, &QComboBox::activated, menu, apply);
+    QObject::connect(background, &QCheckBox::clicked, menu, apply);
+    for (auto* box : activities)
+        QObject::connect(box, &QCheckBox::clicked, menu, apply);
+    QObject::connect(all, &QCheckBox::clicked, menu, [=](bool enabled) {
+        for (auto* box : activities)
+            box->setChecked(enabled);
+        apply();
+    });
+    QObject::connect(reset, &QPushButton::clicked, menu, clear);
+    QObject::connect(done, &QPushButton::clicked, menu, &QMenu::close);
+    QObject::connect(menu, &QMenu::aboutToShow, menu, [=, &history] {
+        NamedIds viewNames, datasetNames;
+        for (int row = 0; row < history.rowCount(); ++row) {
+            const auto entry = history.index(row, 0).data(HistoryModel::Entry).value<Record>();
+            viewNames.insert(entry.views);
+            datasetNames.insert(entry.datasets);
+        }
+        fillChoices(views, viewNames, 2);
+        fillChoices(datasets, datasetNames, 1);
+    });
+    button->setCheckable(true);
+    QObject::connect(button, &QToolButton::clicked, menu, [=] {
+        button->setChecked(filter->active());
+        menu->popup(button->mapToGlobal(QPoint(0, button->height())));
+    });
+    follow();
+    apply();
+}
 
 // Two lines keep the action and its result readable in a narrow dock.
 // Expanded detail rows use the ordinary Qt delegate.
@@ -135,6 +322,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     search->setPlaceholderText(tr("Search history"));
     search->setClearButtonEnabled(true);
     search->setMinimumWidth(60);
+    auto* filters = new QToolButton(this);
+    filters->setIcon(icon("filter"));
+    filters->setAccessibleName(tr("Filter history"));
     auto* pause = new QToolButton(this);
     pause->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     auto* clear = new QToolButton(this);
@@ -142,6 +332,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     clear->setToolTip(tr("Clear session history"));
     clear->setAccessibleName(clear->toolTip());
     toolbar->addWidget(search, 1);
+    toolbar->addWidget(filters);
     toolbar->addWidget(pause);
     toolbar->addWidget(clear);
     layout->addLayout(toolbar);
@@ -170,9 +361,6 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     pages->addWidget(empty);
     layout->addWidget(pages, 1);
 
-    auto* background = new QCheckBox(tr("Show background updates"), this);
-    background->setToolTip(tr("Include changes without a matching interaction. Expand an entry to see its related updates."));
-    layout->addWidget(background);
     auto* status = new QLabel(this);
     status->setToolTip(tr("Only the latest %1 entries are kept. History is cleared when you open or create a project.")
                            .arg(HistoryModel::maximumEntries));
@@ -188,8 +376,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
         clear->setEnabled(history.rowCount() > 0);
         pages->setCurrentWidget(filter->rowCount() ? static_cast<QWidget*>(tree) : empty);
         if (!filter->rowCount()) {
-            empty->setText(history.rowCount() && search->text().isEmpty() && !background->isChecked()
-                           ? tr("Only background updates recorded.") : history.rowCount() ? tr("No matching activity") :
+            empty->setText(history.rowCount() && search->text().isEmpty() && !filter->active()
+                           ? tr("Only background updates recorded. Use the filter button to show them.") :
+                           history.rowCount() ? tr("No matching activity") :
                            paused ? tr("Recording paused") : tr("Open a view, select data or change a setting to start."));
         }
         const auto count = filter->rowCount() == history.rowCount() ? QString::number(history.rowCount())
@@ -197,10 +386,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
         status->setText(tr("%1  ·  %2").arg(paused ? tr("Paused") : tr("This session"), count));
     };
 
-    connect(background, &QCheckBox::toggled, this, [filter, refresh](bool show) {
-        filter->showBackground(show);
-        refresh();
-    });
+    installFilters(filters, history, filter, refresh);
     connect(search, &QLineEdit::textChanged, this, [filter, refresh](const QString& text) {
         filter->setFilterFixedString(text.trimmed());
         refresh();

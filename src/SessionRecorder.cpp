@@ -182,17 +182,19 @@ WidgetAction* publicControl(WidgetAction* action)
 Context contextOf(Plugin* plugin, WidgetAction* action = nullptr)
 {
     Context context{ plugin->getId(), plugin->getGuiName(), plugin->getType() == Type::VIEW };
-    if (context.isView)
-        context.activity = action ? Activity::Visualization : Activity::Views;
+    // Only the view lifecycle belongs to Views. Ordinary settings and
+    // commands keep the Other default unless a standard control identifies them.
+    if (context.isView && !action)
+        context.activity = Activity::Views;
     else if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
         context.activity = Activity::Analysis;
         for (const auto& input : analysis->getInputDatasets())
             context.datasets.insert(datasetRef(input));
         for (const auto& output : analysis->getOutputDatasets())
             context.datasets.insert(datasetRef(output));
-    } else if (plugin->getType() == Type::LOADER || plugin->getType() == Type::WRITER ||
-               plugin->getType() == Type::TRANSFORMATION)
-        context.activity = Activity::Data;
+    } else if (!action && (plugin->getType() == Type::LOADER || plugin->getType() == Type::WRITER ||
+                           plugin->getType() == Type::TRANSFORMATION))
+        context.activity = Activity::Datasets;
 
     if (auto* shared = publicControl(action))
         context.publicActionId = shared->getId();
@@ -447,7 +449,7 @@ void SessionRecorder::start()
     connect(&projects(), &AbstractProjectManager::projectImported, this, [this] {
         if (recording())
             _history.addEvent("file-import", tr("Project data imported"), tr("Current project"), {},
-                              { {}, {}, false, Activity::Data });
+                              { {}, {}, false, Activity::Datasets });
     });
 
     connect(&plugins(), &AbstractPluginManager::pluginAdded, this, [this](Plugin* plugin) {
@@ -476,7 +478,7 @@ void SessionRecorder::start()
         QStringList details{ tr("Type · %1").arg(dataset->getDataType().getTypeString()) };
         if (parent.isValid())
             details << tr("Parent · %1").arg(parent->getGuiName());
-        Context context{ {}, {}, false, Activity::Data, datasetRef(dataset) };
+        Context context{ {}, {}, false, Activity::Datasets, datasetRef(dataset) };
         context.datasets.insert(datasetRef(parent));
         _history.addEvent("database", tr("Dataset added"), dataset->getGuiName(), details, context);
     });
@@ -486,7 +488,7 @@ void SessionRecorder::start()
         if (recording())
             _history.addEvent("trash", tr("Dataset removed"), dataset->getGuiName(),
                               { tr("Type · %1").arg(dataset->getDataType().getTypeString()) },
-                              { {}, {}, false, Activity::Data, datasetRef(dataset) });
+                              { {}, {}, false, Activity::Datasets, datasetRef(dataset) });
         _history.forgetDataset(dataset->getId());
     });
 

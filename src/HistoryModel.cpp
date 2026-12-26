@@ -262,7 +262,7 @@ void HistoryModel::associate(Record& record)
     // Selection events carry the IDs of all datasets notified by Core. Only
     // associate views known to use those IDs. Sharing a dataset alone does
     // not make an unrelated control edit a shared interaction.
-    const bool useViewData = record.selections.isEmpty() && record.activity != Activity::Data;
+    const bool useViewData = record.selections.isEmpty() && record.activity != Activity::Datasets;
     for (auto it = _viewData.cbegin(); it != _viewData.cend(); ++it) {
         if (record.selections.isEmpty() && !record.views.contains(it.key()))
             continue;
@@ -333,7 +333,7 @@ void HistoryModel::commit(Pending batch)
         title = tr("Opened view");
         subtitle = batch.openedView.name;
     } else if (input.kind == Interaction::Kind::Drop) {
-        record.activity = Activity::Data;
+        record.activity = Activity::Datasets;
         icon = "database";
         title = input.dropTarget.isEmpty() ? tr("Dropped dataset") : tr("Drop · %1").arg(input.dropTarget);
         subtitle = tr("%1 · %2").arg(input.datasets, input.plugin);
@@ -343,6 +343,10 @@ void HistoryModel::commit(Pending batch)
         const auto command = batch.commands.takeFirst();
         record.actionId = command.key;
         record.activity = command.context.activity;
+        // A custom command can restore a shared selection. Merely saving
+        // a selection inside a view produces no dataset selection event.
+        if (record.activity == Activity::Other && !selections.isEmpty())
+            record.activity = Activity::Selection;
         icon = "bolt";
         title = command.title;
         subtitle = command.source;
@@ -414,7 +418,7 @@ void HistoryModel::commit(Pending batch)
         switch (main->setting) {
             case Setting::Zoom:
             case Setting::Viewport: record.activity = Activity::Navigation; break;
-            case Setting::Dataset: record.activity = Activity::Data; break;
+            case Setting::Dataset: record.activity = Activity::Datasets; break;
             case Setting::Tool: record.activity = Activity::Selection; break;
             default: break;
         }

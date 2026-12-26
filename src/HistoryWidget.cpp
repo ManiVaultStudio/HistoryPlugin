@@ -156,12 +156,11 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     };
     const ActivityOption options[] = {
         {Activity::Views, QObject::tr("Views"), QObject::tr("Opening and closing views.")},
-        {Activity::Data, QObject::tr("Data"), QObject::tr("Loading, assigning and removing datasets.")},
-        {Activity::Visualization, QObject::tr("Visualization"), QObject::tr("Changes to dimensions, colors and other visual settings.")},
+        {Activity::Datasets, QObject::tr("Datasets"), QObject::tr("Creating, importing, assigning and removing datasets.")},
+        {Activity::Selection, QObject::tr("Selection"), QObject::tr("Changing selections and adjusting selection tools.")},
         {Activity::Navigation, QObject::tr("Navigation"), QObject::tr("Zooming, panning and resetting the view.")},
-        {Activity::Selection, QObject::tr("Selection"), QObject::tr("Selection changes and tool settings.")},
-        {Activity::Analysis, QObject::tr("Analysis"), QObject::tr("Analysis settings, runs and results.")},
-        {Activity::Other, QObject::tr("Other"), QObject::tr("Actions outside the listed categories.")}
+        {Activity::Analysis, QObject::tr("Analysis"), QObject::tr("Settings and runs of analysis plugins.")},
+        {Activity::Other, QObject::tr("Other"), QObject::tr("Dimension changes, visual settings and other commands.")}
     };
     QMap<Activity, QCheckBox*> activities;
     int i = 0;
@@ -175,13 +174,14 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     }
     auto* background = new QCheckBox(QObject::tr("Show background updates"), content);
     background->setToolTip(QObject::tr("Include updates with no clear user action."));
-    grid->addWidget(background, 7, 0, 1, 3);
+    const int backgroundRow = grid->rowCount();
+    grid->addWidget(background, backgroundRow, 0, 1, 3);
     auto* reset = new QPushButton(QObject::tr("Reset filters"), content);
     reset->setToolTip(QObject::tr("Restore default filters and keep the search text."));
     auto* done = new QPushButton(QObject::tr("Done"), content);
     done->setToolTip(QObject::tr("Close the panel. Filters apply immediately."));
-    grid->addWidget(reset, 8, 0, 1, 2);
-    grid->addWidget(done, 8, 2);
+    grid->addWidget(reset, backgroundRow + 1, 0, 1, 2);
+    grid->addWidget(done, backgroundRow + 1, 2);
 
     const auto apply = [=, &history] {
         Criteria criteria;

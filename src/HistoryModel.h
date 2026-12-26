@@ -14,7 +14,7 @@ namespace history {
 
 // Roles of shared ManiVault controls, independent of the plugin hosting them.
 enum class Setting { Parameter, Choice, Dataset, Zoom, Viewport, Tool };
-enum class Activity { Views, Data, Visualization, Navigation, Selection, Analysis, Other };
+enum class Activity { Views, Datasets, Selection, Navigation, Analysis, Other };
 
 struct Context {
     QString pluginId, name;

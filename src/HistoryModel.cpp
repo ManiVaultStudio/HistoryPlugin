@@ -23,7 +23,10 @@ QString elapsedText(qint64 milliseconds)
 HistoryModel::HistoryModel()
 {
     _timer.setSingleShot(true);
-    connect(&_timer, &QTimer::timeout, this, &HistoryModel::flush);
+    _timer.setTimerType(Qt::PreciseTimer);
+    _updateTimer.setSingleShot(true);
+    connect(&_timer, &QTimer::timeout, this, [this] { commit(std::exchange(_pending, Pending{})); });
+    connect(&_updateTimer, &QTimer::timeout, this, [this] { commit(std::exchange(_updates, Pending{})); });
 }
 
 void HistoryModel::setPaused(bool paused)
@@ -44,9 +47,23 @@ void HistoryModel::setPaused(bool paused)
 void HistoryModel::clearHistory()
 {
     _timer.stop();
+    _updateTimer.stop();
     _pending = {};
+    _updates = {};
+    _nonEmptySelections.clear();
     _runs.clear();
     clear();
+}
+
+void HistoryModel::openView(const QString& pluginId, const QString& name)
+{
+    if (_paused)
+        return;
+
+    // A caller can load data immediately after pluginAdded. Only unprompted
+    // settings from this instance belong to the initial view entry.
+    flush();
+    prepare("settings/" + pluginId, {}).openedView = name;
 }
 
 void HistoryModel::addEvent(const QString& icon, const QString& title, const QString& subtitle,
@@ -59,50 +76,58 @@ void HistoryModel::addEvent(const QString& icon, const QString& title, const QSt
     appendEntry(icon, title, subtitle, details);
 }
 
-void HistoryModel::prepare(const QString& key, const Interaction& input)
+HistoryModel::Pending& HistoryModel::prepare(const QString& key, const Interaction& input)
 {
-    // Related effects can arrive before the initiating control emits its own signal.
-    // Without input evidence use the explicit batch key, never proximity alone.
-    if (_timer.isActive() && (_pending.input.sequence != input.sequence ||
-                              (!input.sequence && _pending.key != key)))
-        flush();
-
-    if (!_timer.isActive()) {
-        _pending.key = key;
-        _pending.input = input;
+    // An unrelated update in another view must not end a wheel burst or
+    // separate a picker's effects from its own (possibly later) signal.
+    if (!input.sequence) {
+        if (_updates.key != key) {
+            commit(std::exchange(_updates, Pending{}));
+            _updates.key = key;
+        }
+        _updateTimer.start(Interaction::settleMs);
+        return _updates;
     }
+
+    if (_pending.input.sequence != input.sequence)
+        flush();
+    _pending.input = input;
+    _timer.start(Interaction::settleMs);
+    return _pending;
 }
 
 void HistoryModel::addChange(const QString& key, const QString& title, const QString& source,
                              const QString& before, const QString& after, const Interaction& input,
-                             const QString& pluginId)
+                             const QString& pluginId, Setting setting)
 {
     if (_paused || key.isEmpty() || before == after)
         return;
 
     // Loading data often initializes many controls in one view. Keep the
     // individual deltas, but show one summary per instance for that burst.
-    prepare(input.sequence || pluginId.isEmpty() ? key : "settings/" + pluginId, input);
-    auto& changes = _pending.changes;
+    auto& changes = prepare(input.sequence || pluginId.isEmpty() ? key : "settings/" + pluginId, input).changes;
     const auto found = std::find_if(changes.begin(), changes.end(), [&key](const Change& change) {
         return change.key == key;
     });
     if (found == changes.end())
-        changes.append(Change{key, title, source, before, after});
+        changes.append(Change{key, title, source, before, after, setting});
     else
         found->after = after;
-    _timer.start(!input.sequence && changes.size() > 1 ? 150 : 400);
 }
 
 void HistoryModel::addSelection(const QString& datasetId, const QString& name, const QString& type,
                                 int count, const Interaction& input)
 {
+    // Repeated tool notifications for an empty selection are not clears.
+    // Equal nonzero counts, on the other hand, can represent different items.
+    if (count > 0)
+        _nonEmptySelections.insert(datasetId);
+    else if (!_nonEmptySelections.remove(datasetId))
+        return;
     if (_paused)
         return;
 
-    prepare("selection", input);
-    _pending.selections.insert(datasetId, Selection{name, type, count});
-    _timer.start(180);
+    prepare("selection", input).selections.insert(datasetId, Selection{name, type, count});
 }
 
 void HistoryModel::addCommand(const QString& key, const QString& title, const QString& source,
@@ -111,8 +136,7 @@ void HistoryModel::addCommand(const QString& key, const QString& title, const QS
     if (_paused)
         return;
 
-    prepare(key, input);
-    auto& commands = _pending.commands;
+    auto& commands = prepare(key, input).commands;
     if (std::none_of(commands.cbegin(), commands.cend(), [&key](const Command& item) { return item.key == key; })) {
         const Command command{ key, title, source };
         if (input.controlId == key)
@@ -120,68 +144,124 @@ void HistoryModel::addCommand(const QString& key, const QString& title, const QS
         else
             commands.append(command);
     }
-    _timer.start(180);
 }
 
 void HistoryModel::flush()
 {
     _timer.stop();
-    auto batch = std::exchange(_pending, Pending{});
+    _updateTimer.stop();
+    commit(std::exchange(_pending, Pending{}));
+    commit(std::exchange(_updates, Pending{}));
+}
+
+void HistoryModel::commit(Pending batch)
+{
     auto& changes = batch.changes;
     changes.removeIf([](const Change& change) { return change.before == change.after; });
     const auto& input = batch.input;
     const auto& selections = batch.selections;
-    if (changes.isEmpty() && selections.isEmpty() && batch.commands.isEmpty())
+    if (batch.openedView.isEmpty() && changes.isEmpty() && selections.isEmpty() && batch.commands.isEmpty())
         return;
 
-    const auto primary = std::find_if(changes.cbegin(), changes.cend(), [&input](const Change& change) {
-        return change.key == input.controlId;
-    });
+    // Resolve the headline after all effects arrive. A dataset drop can reset
+    // a viewport and several pickers before the data source itself changes.
+    const auto findChange = [&changes](auto matches) -> const Change* {
+        const auto it = std::find_if(changes.cbegin(), changes.cend(), matches);
+        return it == changes.cend() ? nullptr : &*it;
+    };
+    const auto direct = findChange([&](const Change& change) { return change.key == input.controlId; });
+    const auto zoom = findChange([](const Change& change) { return change.setting == Setting::Zoom; });
+    const auto tool = findChange([](const Change& change) { return change.setting == Setting::Tool; });
+    const auto viewport = findChange([](const Change& change) { return change.setting == Setting::Viewport; });
+    const bool wheel = input.kind == Interaction::Kind::Wheel;
+    const bool drag = input.kind == Interaction::Kind::Drag;
+    const bool directCommand = !batch.commands.isEmpty() && batch.commands.first().key == input.controlId;
+    const bool cleared = !selections.isEmpty() && std::all_of(selections.cbegin(), selections.cend(),
+        [](const Selection& selection) { return selection.count == 0; });
+    bool background = !input.sequence && batch.openedView.isEmpty();
     QString icon, title, subtitle;
     QStringList details;
     const Change* main = nullptr;
-    if (primary == changes.cend() && changes.size() > 1 && selections.isEmpty() && batch.commands.isEmpty()) {
-        icon = "sliders";
-        title = tr("%1 settings updated").arg(changes.size());
-        subtitle = changes.constFirst().source.section(" / ", 0, 0);
-    } else if (primary != changes.cend() || (!changes.isEmpty() && selections.isEmpty() && batch.commands.isEmpty())) {
-        main = primary != changes.cend() ? &*primary : &changes.constFirst();
-        icon = "sliders";
-        title = primary != changes.cend() ? tr("Changed %1").arg(main->title) : tr("%1 updated").arg(main->title);
-        subtitle = tr("%1 → %2").arg(main->before, main->after);
-        details << main->source << tr("Previous value · %1").arg(main->before) << tr("New value · %1").arg(main->after);
-    } else if (!selections.isEmpty()) {
-        icon = "arrow-pointer";
-        const bool cleared = std::all_of(selections.cbegin(), selections.cend(), [](const Selection& selection) {
-            return selection.count == 0;
-        });
-        if (selections.size() == 1) {
-            const auto& selection = selections.first();
-            title = cleared ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
-            subtitle = tr("%1 (%2)").arg(selection.name, selection.type);
-        } else {
-            title = cleared ? tr("Selection cleared in %1 datasets").arg(selections.size())
-                            : tr("Selection changed in %1 datasets").arg(selections.size());
-            subtitle = input.plugin.isEmpty() ? tr("%1 and %2 more").arg(selections.first().name).arg(selections.size() - 1)
-                                              : tr("Recent input · %1").arg(input.plugin);
-        }
-    } else {
+    if (!batch.openedView.isEmpty()) {
+        icon = "eye";
+        title = tr("Opened view");
+        subtitle = batch.openedView;
+    } else if (input.kind == Interaction::Kind::Drop) {
+        icon = "database";
+        title = input.dropTarget.isEmpty() ? tr("Dropped dataset") : tr("Drop · %1").arg(input.dropTarget);
+        subtitle = tr("%1 · %2").arg(input.datasets, input.plugin);
+    } else if (direct) {
+        main = direct;
+    } else if (!batch.commands.isEmpty() && !cleared && (directCommand || selections.isEmpty())) {
         const auto command = batch.commands.takeFirst();
         icon = "bolt";
         title = command.title;
         subtitle = command.source;
+    } else if (wheel && tool) {
+        main = tool;
+    } else if ((wheel || drag) && zoom) {
+        main = zoom;
+    } else if (drag && viewport && selections.isEmpty()) {
+        icon = "arrows-up-down-left-right";
+        title = tr("Panned view");
+        subtitle = input.plugin;
+    } else if (!selections.isEmpty()) {
+        icon = "arrow-pointer";
+        if (selections.size() == 1) {
+            const auto& selection = selections.first();
+            title = cleared ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
+            subtitle = tr("%1 (%2)").arg(selection.name, selection.type);
+            if (!input.plugin.isEmpty())
+                subtitle += tr(" · %1").arg(input.plugin);
+        } else {
+            title = cleared ? tr("Selection cleared in %1 datasets").arg(selections.size())
+                            : tr("Selection changed in %1 datasets").arg(selections.size());
+            subtitle = input.plugin.isEmpty() ? tr("%1 and %2 more").arg(selections.first().name).arg(selections.size() - 1)
+                                              : input.plugin;
+        }
+    } else if (changes.size() == 1) {
+        main = &changes.constFirst();
+    } else {
+        // A custom widget may not expose its control. Prefer one unambiguous
+        // picker result, but never guess between several candidate settings.
+        if (input.sequence) {
+            for (const auto& change : std::as_const(changes)) {
+                if (change.setting != Setting::Dataset && change.setting != Setting::Choice)
+                    continue;
+                if (main) {
+                    main = nullptr;
+                    break;
+                }
+                main = &change;
+            }
+        }
+        if (!main) {
+            icon = "sliders";
+            background = !wheel && !drag;
+            title = wheel ? tr("Wheel adjustment") : drag ? tr("Drag adjustment") :
+                    tr("%1 settings updated").arg(changes.size());
+            subtitle = changes.constFirst().source.section(" / ", 0, 0);
+        }
     }
 
-    if (!input.plugin.isEmpty()) {
-        if (primary == changes.cend() && selections.size() <= 1)
-            details << tr("Recent input · %1").arg(input.plugin);
-        if (main)
-            subtitle += tr(" · %1").arg(input.plugin);
-    } else {
-        if (main)
-            subtitle += tr(" · %1").arg(main->source.section(" / ", 0, 0));
-        details << tr("No matching input observed");
+    if (main) {
+        if (main == zoom && (wheel || drag || direct)) {
+            icon = "magnifying-glass";
+            title = tr("Zoomed");
+            subtitle = tr("%1% → %2%").arg(main->before, main->after);
+        } else {
+            icon = "sliders";
+            title = direct || (wheel && main == tool) ? tr("Changed %1").arg(main->title)
+                                                     : tr("%1 updated").arg(main->title);
+            subtitle = tr("%1 → %2").arg(main->before, main->after);
+        }
+        subtitle += tr(" · %1").arg(main->source.section(" / ", 0, 0));
+        details << main->source << tr("Previous value · %1").arg(main->before) << tr("New value · %1").arg(main->after);
     }
+    if (background && !input.sequence)
+        details << tr("No matching input observed");
+    else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other)
+        details << tr("Recent input · %1").arg(input.plugin);
 
     for (const auto& command : std::as_const(batch.commands))
         details << tr("Command · %1 · %2").arg(command.title, command.source);
@@ -193,7 +273,7 @@ void HistoryModel::flush()
         const auto count = selection.count == 0 ? tr("Cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
         details << tr("%1 (%2) · %3").arg(selection.name, selection.type, count);
     }
-    appendEntry(icon, title, subtitle, details);
+    appendEntry(icon, title, subtitle, details, background);
 }
 
 void HistoryModel::beginRun(const QString& id, const QString& name, const QString& output,
@@ -261,10 +341,11 @@ void HistoryModel::finishRun(const QString& id, Outcome outcome, const QString& 
 }
 
 QStandardItem* HistoryModel::appendEntry(const QString& icon, const QString& title,
-                                        const QString& subtitle, const QStringList& details)
+                                        const QString& subtitle, const QStringList& details, bool background)
 {
     auto* entry = new QStandardItem();
     entry->setEditable(false);
+    entry->setData(background, Background);
     entry->setData(QTime::currentTime().toString("HH:mm:ss"), Time);
     setEntry(entry, icon, title, subtitle, details);
     if (rowCount() >= maximumEntries)

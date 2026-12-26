@@ -8,21 +8,29 @@
 #include <AnalysisPlugin.h>
 #include <CoreInterface.h>
 #include <DatasetTask.h>
+#include <DatasetsMimeData.h>
 #include <Set.h>
 #include <ViewPlugin.h>
 #include <actions/DatasetPickerAction.h>
 #include <actions/DecimalAction.h>
 #include <actions/IntegralAction.h>
+#include <actions/NavigationAction.h>
 #include <actions/OptionAction.h>
 #include <actions/OptionsAction.h>
+#include <actions/PixelSelectionAction.h>
 #include <actions/ToggleAction.h>
 #include <actions/TriggerAction.h>
 #include <actions/WidgetActionViewWidget.h>
 #include <event/Event.h>
+#include <widgets/DropWidget.h>
 
+#include <QAbstractItemView>
 #include <QApplication>
+#include <QCompleter>
+#include <QDropEvent>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
-#include <QMouseEvent>
 #include <QPointer>
 #include <QThread>
 #include <QToolButton>
@@ -81,6 +89,72 @@ QString actionSource(WidgetAction* action, Plugin* plugin)
     }
     path.prepend(plugin->getGuiName());
     return path.join(" / ");
+}
+
+Setting settingOf(WidgetAction* action)
+{
+    if (qobject_cast<DatasetPickerAction*>(action))
+        return Setting::Dataset;
+    if (qobject_cast<OptionAction*>(action) || qobject_cast<OptionsAction*>(action))
+        return Setting::Choice;
+    if (qobject_cast<PixelSelectionAction*>(action->parent()) && qobject_cast<DecimalAction*>(action))
+        return Setting::Tool;
+
+    // A single navigation gesture updates several coordinates and a scale.
+    // Identify these by the shared action objects, even if a view renames them.
+    for (auto* child = action; child; child = child->getParent()) {
+        if (auto* nav = child->getParent<NavigationAction>()) {
+            if (child == &nav->getZoomPercentageAction())
+                return Setting::Zoom;
+            if (child == &nav->getZoomCenterAction() || child == &nav->getZoomRectangleAction() ||
+                child == &nav->getZoomFactorAction())
+                return Setting::Viewport;
+            break;
+        }
+    }
+    return Setting::Parameter;
+}
+
+QString settingTitle(WidgetAction* action)
+{
+    // The dimension picker wraps an OptionAction. Use the wrapper's own
+    // label (e.g. X or Y) without linking to a data plugin.
+    if (auto* parent = action->getParent(); parent && qobject_cast<OptionAction*>(action) &&
+        parent->metaObject()->indexOfSignal("currentDimensionNameChanged(QString)") >= 0) {
+        const auto label = parent->text().simplified();
+        if (!label.isEmpty()) {
+            if (!label.contains("dimension", Qt::CaseInsensitive))
+                return QObject::tr("%1 dimension").arg(label);
+            if (const auto* group = parent->getParent(); group && !group->text().isEmpty())
+                return QObject::tr("%1 · %2").arg(group->text().simplified(), label);
+            return label;
+        }
+    }
+    return action->text().simplified();
+}
+
+QString dropTarget(QObject* receiver, const QPoint& position)
+{
+    // Core's DropWidget filters drops on its parent, then destroys the regions.
+    // Hit-test only during dispatch. A custom region need not provide a title.
+    for (auto* object : receiver->children()) {
+        auto* overlay = dynamic_cast<DropWidget*>(object);
+        if (!overlay)
+            continue;
+        for (auto* child : overlay->children()) {
+            auto* region = dynamic_cast<DropWidget::DropRegionContainerWidget*>(child);
+            if (!region || !region->geometry().contains(position))
+                continue;
+            const auto* widget = region->getDropRegion()->getWidget();
+            if (!widget || widget->objectName() != "StandardWidget")
+                continue;
+            // The standard presentation has an icon, title and description.
+            const auto labels = widget->findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly);
+            if (labels.size() == 3)
+                return labels.at(1)->text().simplified();
+        }
+    }
+    return {};
 }
 
 QString datasetLabel(const mv::Dataset<>& dataset)
@@ -161,51 +235,42 @@ bool SessionRecorder::recording() const
 
 Interaction SessionRecorder::recentInput(Plugin* owner, WidgetAction* control) const
 {
-    if (!_sinceInput.isValid() || _sinceInput.elapsed() > 250 || !_inputOwner || !_attached.contains(_inputOwner))
+    auto* origin = dynamic_cast<Plugin*>(_gestures.owner());
+    if (!_gestures.recent() || !_attached.contains(origin))
         return {};
     // Two views may have private actions linked to the same public parameter.
-    if (owner && owner != _inputOwner.data() &&
+    if (owner && owner != origin &&
         (!control || !_sharedControl || control->getPublicAction() != _sharedControl.data()))
         return {};
-    return _input;
+    return _gestures.input();
 }
 
 bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
 {
-    // Observe the receiving widget only. No key contents, pointer coordinates
-    // or text are collected. Always let the original event pass through.
-    if (!event->spontaneous() || _shuttingDown)
+    // Qt can forward a native drop or shortcut as a non-spontaneous event.
+    // Never consume an event or retain typed text, key values or positions.
+    const auto type = event->type();
+    if (_shuttingDown || (!event->spontaneous() && type != QEvent::Drop && type != QEvent::Shortcut))
         return false;
 
-    const auto type = event->type();
-    switch (type) {
-        case QEvent::MouseMove:
-            if (!_dragging || static_cast<QMouseEvent*>(event)->buttons() == Qt::NoButton)
-                return false;
-            break;
-        case QEvent::MouseButtonPress:
-        case QEvent::MouseButtonDblClick:
-        case QEvent::MouseButtonRelease:
-        case QEvent::KeyPress:
-        case QEvent::KeyRelease:
-        case QEvent::Shortcut:
-        case QEvent::Wheel:
-        case QEvent::Drop:
-        case QEvent::TouchBegin:
-        case QEvent::TouchEnd:
-            break;
-        default:
-            return false;
-    }
-
+    if (!_gestures.accepts(receiver, event))
+        return false;
     if (!recording()) {
-        _sinceInput.invalidate();
+        _gestures.reset();
         return false;
     }
 
     Plugin* owner = nullptr;
     WidgetAction* control = nullptr;
-    for (auto* object = receiver; object; object = object->parent()) {
+    auto* origin = receiver;
+    // A search completion popup lives outside its picker in the QObject tree.
+    if (auto* popup = QApplication::activePopupWidget(); popup && receiver->isWidgetType() &&
+        static_cast<QWidget*>(receiver)->window() == popup) {
+        auto* edit = qobject_cast<QLineEdit*>(QApplication::focusWidget());
+        if (edit && edit->completer() && edit->completer()->popup() == popup)
+            origin = edit;
+    }
+    for (auto* object = origin; object; object = object->parent()) {
         auto* candidate = qobject_cast<WidgetAction*>(object);
         if (auto* wrapper = dynamic_cast<WidgetActionViewWidget*>(object))
             candidate = wrapper->getAction();
@@ -223,25 +288,39 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
             break;
     }
 
-    const bool press = type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick;
-    const bool sameDrag = _dragging && (type == QEvent::MouseMove || type == QEvent::MouseButtonRelease);
-    _dragging = press || (sameDrag && type == QEvent::MouseMove);
     if (!_attached.contains(owner)) {
-        _sinceInput.invalidate();
+        _gestures.reset();
         return false;
     }
 
-    const QString id = control ? control->getId() : QString{};
-    const bool sameControl = !press && type != QEvent::TouchBegin && !id.isEmpty() && id == _input.controlId && _sinceInput.isValid()
-                          && _sinceInput.elapsed() <= 400 && !qobject_cast<TriggerAction*>(control);
-    if (owner != _inputOwner.data() || !_sinceInput.isValid() ||
-        (!sameDrag && !sameControl && type != QEvent::KeyRelease))
-        ++_input.sequence;
-    _inputOwner = owner;
+    auto& input = _gestures.advance(receiver, event, owner, owner->getGuiName(),
+                                   control ? control->getId() : QString{}, qobject_cast<TriggerAction*>(control));
     _sharedControl = control ? control->getPublicAction() : nullptr;
-    _input.plugin = owner->getGuiName();
-    _input.controlId = id;
-    _sinceInput.start();
+    if (type != QEvent::Drop)
+        return false;
+
+    const auto* drop = static_cast<QDropEvent*>(event);
+    const auto* data = dynamic_cast<const mv::DatasetsMimeData*>(drop->mimeData());
+    if (!data)
+        return false;
+    QStringList names;
+    for (const auto& dataset : data->getDatasetsRef())
+        if (dataset.isValid())
+            names << dataset->getGuiName();
+    if (names.isEmpty())
+        return false;
+
+    input.kind = Interaction::Kind::Drop;
+    input.datasets = optionsLabel(names);
+    input.dropTarget = dropTarget(receiver, drop->position().toPoint());
+    if (input.dropTarget.isEmpty() && control)
+        input.dropTarget = settingTitle(control);
+    // Large synchronous loads can take seconds. Expire the hint through the
+    // event loop. A drop alone creates no entry without observable effects.
+    QTimer::singleShot(250, this, [this, sequence = input.sequence] {
+        if (_gestures.input().sequence == sequence)
+            _gestures.reset();
+    });
     return false;
 }
 
@@ -251,10 +330,8 @@ void SessionRecorder::start()
 
     qApp->installEventFilter(this);
     const auto resetInput = [this] {
-        _sinceInput.invalidate();
-        _inputOwner.clear();
+        _gestures.reset();
         _sharedControl.clear();
-        _dragging = false;
     };
     connect(&_history, &HistoryModel::pausedChanged, this, resetInput);
     connect(&_history, &HistoryModel::modelReset, this, resetInput);
@@ -308,7 +385,10 @@ void SessionRecorder::start()
         _history.addEvent("database", tr("Dataset added"), dataset->getGuiName(), details);
     });
     connect(&mv::data(), &AbstractDataManager::datasetAboutToBeRemoved, this, [this](const Dataset<>& dataset) {
-        if (recording() && dataset.isValid())
+        if (!dataset.isValid())
+            return;
+        _history.forgetSelection(dataset->getId());
+        if (recording())
             _history.addEvent("trash", tr("Dataset removed"), dataset->getGuiName(),
                               { tr("Type · %1").arg(dataset->getDataType().getTypeString()) });
     });
@@ -316,7 +396,7 @@ void SessionRecorder::start()
     _selectionListener = std::make_unique<EventListener>();
     _selectionListener->addSupportedEventType(static_cast<std::uint32_t>(EventType::DatasetDataSelectionChanged));
     _selectionListener->registerDataEvent([this](DatasetEvent* event) {
-        if (QThread::currentThread() != thread() || !recording())
+        if (QThread::currentThread() != thread() || _shuttingDown || (!recording() && !_history.isPaused()))
             return;
 
         const auto dataset = event->getDataset();
@@ -428,8 +508,10 @@ void SessionRecorder::pluginChanged(Plugin* plugin, bool added)
 
     const bool view = plugin->getType() == Type::VIEW;
     if (view) {
-        _history.addEvent(added ? "eye" : "eye-slash", added ? tr("Opened view") : tr("Closed view"),
-                          plugin->getGuiName());
+        if (added)
+            _history.openView(plugin->getId(), plugin->getGuiName());
+        else
+            _history.addEvent("eye-slash", tr("Closed view"), plugin->getGuiName());
     } else if (added) {
         QStringList details;
         if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
@@ -461,15 +543,16 @@ void SessionRecorder::observe(WidgetAction* action)
     const auto watch = [this, action, plugin](auto* control, auto signal, auto format, const auto& initial) {
         connect(control, signal, this,
                 [this, control = QPointer<WidgetAction>(action), owner = QPointer<Plugin>(plugin),
-                 format, previous = format(initial)](const auto& value) mutable {
+                 setting = settingOf(action), format, previous = format(initial)](const auto& value) mutable {
             if (!control || !_attached.contains(owner))
                 return;
             const QString current = format(value);
             if (recording() && current != previous) {
                 const auto input = recentInput(owner, control);
-                if (control->isEnabled() || input.controlId == control->getId() || qobject_cast<DatasetPickerAction*>(control.data()))
-                    _history.addChange(control->getId(), control->text().simplified(), actionSource(control, owner),
-                                       previous, current, input, owner->getId());
+                if (control->isEnabled() || input.controlId == control->getId() || setting == Setting::Dataset ||
+                    setting == Setting::Zoom || setting == Setting::Viewport)
+                    _history.addChange(control->getId(), settingTitle(control), actionSource(control, owner),
+                                       previous, current, input, owner->getId(), setting);
             }
             previous = current;
         });

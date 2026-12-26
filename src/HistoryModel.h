@@ -1,27 +1,25 @@
 #pragma once
 
+#include "Interaction.h"
+
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMap>
+#include <QSet>
 #include <QStandardItemModel>
 #include <QTimer>
 
 namespace history {
 
-// A short-lived hint from Qt input dispatch. Never contains the input itself.
-struct Interaction
-{
-    quint64 sequence = 0;
-    QString plugin;
-    QString controlId;
-};
+// Roles of shared ManiVault controls, independent of the plugin hosting them.
+enum class Setting { Parameter, Choice, Dataset, Zoom, Viewport, Tool };
 
 class HistoryModel final : public QStandardItemModel
 {
     Q_OBJECT
 
 public:
-    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText };
+    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText, Background };
     enum class Outcome { Finished, Aborted, Interrupted, Paused };
     static constexpr int maximumEntries = 5000;
 
@@ -29,13 +27,15 @@ public:
     bool isPaused() const { return _paused; }
     void setPaused(bool paused);
     void clearHistory();
+    void openView(const QString& pluginId, const QString& name);
     void addEvent(const QString& icon, const QString& title, const QString& subtitle,
                   const QStringList& details = {});
     void addChange(const QString& key, const QString& title, const QString& source,
                    const QString& before, const QString& after, const Interaction& input = {},
-                   const QString& pluginId = {});
+                   const QString& pluginId = {}, Setting setting = Setting::Parameter);
     void addSelection(const QString& datasetId, const QString& name, const QString& type,
                       int count, const Interaction& input = {});
+    void forgetSelection(const QString& datasetId) { _nonEmptySelections.remove(datasetId); }
     void addCommand(const QString& key, const QString& title, const QString& source,
                     const Interaction& input);
     void flush();
@@ -53,6 +53,7 @@ signals:
 private:
     struct Change {
         QString key, title, source, before, after;
+        Setting setting;
     };
     struct Selection {
         QString name, type;
@@ -63,7 +64,7 @@ private:
     };
     struct Pending {
         Interaction input;
-        QString key;
+        QString key, openedView;
         QList<Change> changes;
         QMap<QString, Selection> selections;
         QList<Command> commands;
@@ -76,15 +77,17 @@ private:
         bool stopRequested = false;
     };
 
-    void prepare(const QString& key, const Interaction& input);
+    Pending& prepare(const QString& key, const Interaction& input);
+    void commit(Pending batch);
     QStandardItem* appendEntry(const QString& icon, const QString& title, const QString& subtitle,
-                               const QStringList& details);
+                               const QStringList& details, bool background = false);
     void setEntry(QStandardItem* entry, const QString& icon, const QString& title,
                   const QString& subtitle, const QStringList& details);
 
     bool _paused = false;
-    QTimer _timer;
-    Pending _pending;
+    QTimer _timer, _updateTimer;
+    Pending _pending, _updates;
+    QSet<QString> _nonEmptySelections;
     QHash<QString, Run> _runs;
 };
 

@@ -30,6 +30,7 @@ endif()
 set(PLUGIN
     src/HistoryPlugin.h
     src/HistoryPlugin.cpp
+    src/Interaction.h
     src/SessionRecorder.h
     src/SessionRecorder.cpp
 )

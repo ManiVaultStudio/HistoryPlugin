@@ -41,11 +41,8 @@ private:
     QSet<mv::gui::WidgetAction*> _controls;
     QSet<mv::DatasetImpl*> _outputs;
     QHash<QObject*, mv::plugin::Plugin*> _views;
-    QPointer<mv::plugin::Plugin> _inputOwner;
+    GestureTracker _gestures;
     QPointer<mv::gui::WidgetAction> _sharedControl;
-    Interaction _input;
-    QElapsedTimer _sinceInput;
-    bool _dragging = false;
     bool _creatingProject = false;
     bool _shuttingDown = false;
 };

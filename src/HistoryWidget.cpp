@@ -2,6 +2,7 @@
 #include "HistoryModel.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -17,6 +18,37 @@
 
 namespace history {
 namespace {
+
+class HistoryFilter final : public QSortFilterProxyModel
+{
+public:
+    using QSortFilterProxyModel::QSortFilterProxyModel;
+
+    void showBackground(bool show)
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        beginFilterChange();
+#endif
+        _showBackground = show;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        endFilterChange(Direction::Rows);
+#else
+        invalidateRowsFilter();
+#endif
+    }
+
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex& parent) const override
+    {
+        if (!parent.isValid() && !_showBackground &&
+            sourceModel()->index(row, 0).data(HistoryModel::Background).toBool())
+            return false;
+        return QSortFilterProxyModel::filterAcceptsRow(row, parent);
+    }
+
+private:
+    bool _showBackground = false;
+};
 
 // Two lines keep the action and its result readable in a narrow dock.
 // Expanded detail rows use the ordinary Qt delegate.
@@ -65,12 +97,13 @@ public:
         const QRect line(left, bounds.top(), width, lineHeight);
         const auto time = index.data(HistoryModel::Time).toString();
         const int timeWidth = row.fontMetrics.horizontalAdvance(time);
-        const bool showTime = width >= timeWidth + 76;
         QFont titleFont = row.font;
         titleFont.setWeight(QFont::DemiBold);
         painter->setFont(titleFont);
-        const auto title = QFontMetrics(titleFont).elidedText(index.data().toString(), Qt::ElideRight,
-                                                            width - (showTime ? timeWidth + 10 : 0));
+        const QFontMetrics metrics(titleFont);
+        const bool showTime = width >= timeWidth + 10 + metrics.horizontalAdvance(index.data().toString());
+        const auto title = metrics.elidedText(index.data().toString(), Qt::ElideRight,
+                                             width - (showTime ? timeWidth + 10 : 0));
         painter->drawText(line, Qt::AlignLeft | Qt::AlignVCenter, title);
 
         painter->setFont(row.font);
@@ -113,7 +146,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     toolbar->addWidget(clear);
     layout->addLayout(toolbar);
 
-    auto* filter = new QSortFilterProxyModel(this);
+    auto* filter = new HistoryFilter(this);
     filter->setSourceModel(&history);
     filter->setFilterCaseSensitivity(Qt::CaseInsensitive);
     filter->setFilterRole(HistoryModel::SearchText);
@@ -137,6 +170,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     pages->addWidget(empty);
     layout->addWidget(pages, 1);
 
+    auto* background = new QCheckBox(tr("Show background updates"), this);
+    background->setToolTip(tr("Include changes without a matching interaction. Expand an entry to see its related updates."));
+    layout->addWidget(background);
     auto* status = new QLabel(this);
     status->setToolTip(tr("Only the latest %1 entries are kept. History is cleared when you open or create a project.")
                            .arg(HistoryModel::maximumEntries));
@@ -152,14 +188,19 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
         clear->setEnabled(history.rowCount() > 0);
         pages->setCurrentWidget(filter->rowCount() ? static_cast<QWidget*>(tree) : empty);
         if (!filter->rowCount()) {
-            empty->setText(history.rowCount() ? tr("No matching activity") :
+            empty->setText(history.rowCount() && search->text().isEmpty() && !background->isChecked()
+                           ? tr("Only background updates recorded.") : history.rowCount() ? tr("No matching activity") :
                            paused ? tr("Recording paused") : tr("Open a view, select data or change a setting to start."));
         }
-        const auto count = search->text().isEmpty() ? QString::number(history.rowCount())
+        const auto count = filter->rowCount() == history.rowCount() ? QString::number(history.rowCount())
                                                     : tr("%1 of %2").arg(filter->rowCount()).arg(history.rowCount());
         status->setText(tr("%1  ·  %2").arg(paused ? tr("Paused") : tr("This session"), count));
     };
 
+    connect(background, &QCheckBox::toggled, this, [filter, refresh](bool show) {
+        filter->showBackground(show);
+        refresh();
+    });
     connect(search, &QLineEdit::textChanged, this, [filter, refresh](const QString& text) {
         filter->setFilterFixedString(text.trimmed());
         refresh();

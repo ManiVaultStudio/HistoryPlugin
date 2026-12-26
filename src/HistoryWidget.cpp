@@ -4,12 +4,15 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QHelpEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
@@ -17,6 +20,7 @@
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
 #include <QToolButton>
+#include <QToolTip>
 #include <QTreeView>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -256,6 +260,110 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     apply();
 }
 
+// Align the star with the title and the activity icon with the subtitle.
+QRect bookmarkRect(const QRect& row, int lineHeight)
+{
+    return QRect(row.left() + 4, row.top() + 5, lineHeight, lineHeight).adjusted(-2, -2, 2, 2);
+}
+
+bool bookmarked(const QModelIndex& index)
+{
+    return index.data(HistoryModel::Entry).value<Record>().bookmarked;
+}
+
+QString bookmarkAction(const QModelIndex& index)
+{
+    return bookmarked(index) ? QObject::tr("Remove bookmark") : QObject::tr("Add bookmark");
+}
+
+class HistoryTree final : public QTreeView
+{
+public:
+    HistoryTree(HistoryModel& history, HistoryFilter* filter, QWidget* parent) :
+        QTreeView(parent), _history(history), _filter(filter)
+    {
+        setModel(filter);
+        setMouseTracking(true);
+        viewport()->setAttribute(Qt::WA_Hover);
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        const auto index = starAt(event->position().toPoint());
+        if (event->button() == Qt::LeftButton && index.isValid()) {
+            setCurrentIndex(index);
+            _pressed = index;
+            event->accept();
+            return;
+        }
+        QTreeView::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && _pressed.isValid()) {
+            const auto index = starAt(event->position().toPoint());
+            if (index == _pressed)
+                _history.toggleBookmark(_filter->mapToSource(index));
+            _pressed = QModelIndex{};
+            event->accept();
+            return;
+        }
+        QTreeView::mouseReleaseEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (starAt(event->position().toPoint()).isValid()) {
+            event->accept();
+            return;
+        }
+        QTreeView::mouseDoubleClickEvent(event);
+    }
+
+    void contextMenuEvent(QContextMenuEvent* event) override
+    {
+        const bool keyboard = event->reason() == QContextMenuEvent::Keyboard;
+        const auto index = keyboard ? currentIndex() : indexAt(event->pos());
+        if (!index.isValid() || index.parent().isValid())
+            return;
+
+        const QPersistentModelIndex source = _filter->mapToSource(index);
+        auto* menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->addAction(bookmarkAction(index), this, [this, source] { _history.toggleBookmark(source); });
+        menu->popup(keyboard ? viewport()->mapToGlobal(visualRect(index).center()) : event->globalPos());
+    }
+
+    bool viewportEvent(QEvent* event) override
+    {
+        if (event->type() == QEvent::ToolTip) {
+            auto* help = static_cast<QHelpEvent*>(event);
+            const auto index = starAt(help->pos());
+            if (index.isValid()) {
+                QToolTip::showText(help->globalPos(), bookmarkAction(index), viewport(),
+                                   bookmarkRect(visualRect(index), fontMetrics().height()));
+                return true;
+            }
+        }
+        return QTreeView::viewportEvent(event);
+    }
+
+private:
+    QModelIndex starAt(const QPoint& pos) const
+    {
+        const auto index = indexAt(pos);
+        if (index.isValid() && !index.parent().isValid() && bookmarkRect(visualRect(index), fontMetrics().height()).contains(pos))
+            return index;
+        return {};
+    }
+
+    HistoryModel& _history;
+    HistoryFilter* _filter;
+    QPersistentModelIndex _pressed;
+};
+
 // Two lines keep the action and its result readable in a narrow dock.
 // Expanded detail rows use the ordinary Qt delegate.
 class EntryDelegate final : public QStyledItemDelegate
@@ -295,8 +403,26 @@ public:
         const auto iconName = index.data(HistoryModel::IconName).toString();
         if (!_icons.contains(iconName))
             _icons.insert(iconName, _icon(iconName));
-        _icons[iconName].paint(painter, QRect(bounds.topLeft(), QSize(lineHeight, lineHeight)),
+        const QRect iconRect(bounds.left(), bounds.top() + lineHeight + 2, lineHeight, lineHeight);
+        _icons[iconName].paint(painter, iconRect,
                                Qt::AlignCenter, selected ? QIcon::Selected : QIcon::Normal);
+
+        const bool marked = bookmarked(index);
+        if (marked || selected || row.state.testFlag(QStyle::State_MouseOver)) {
+            const auto center = QRectF(bookmarkRect(row.rect, lineHeight)).center();
+            QPolygonF star;
+            for (int i = 0; i < 10; ++i) {
+                const auto radius = lineHeight * (i % 2 ? 0.21 : 0.46);
+                star << center + QLineF::fromPolar(radius, 90 - i * 36).p2();
+            }
+            const auto color = row.palette.base().color().lightness() < 128 ? QColor("#ffca55") : QColor("#ad6700");
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing);
+            painter->setPen(QPen(selected || !marked ? foreground : color, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->setBrush(marked ? QBrush(color) : Qt::NoBrush);
+            painter->drawPolygon(star);
+            painter->restore();
+        }
 
         const int left = bounds.left() + lineHeight + 8;
         const int width = qMax(0, bounds.right() - left);
@@ -363,7 +489,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     filter->setAutoAcceptChildRows(true);
 
     auto* pages = new QStackedWidget(this);
-    auto* tree = new QTreeView(pages);
+    auto* tree = new HistoryTree(history, filter, pages);
     tree->setAccessibleName(tr("History"));
     tree->setHeaderHidden(true);
     tree->setIndentation(16);
@@ -371,7 +497,6 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     tree->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tree->setItemDelegate(new EntryDelegate(icon, tree));
-    tree->setModel(filter);
     tree->header()->setSectionResizeMode(QHeaderView::Stretch);
     auto* empty = new QLabel(pages);
     empty->setAlignment(Qt::AlignCenter);
@@ -381,7 +506,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     layout->addWidget(pages, 1);
 
     auto* status = new QLabel(this);
-    status->setToolTip(tr("Only the latest %1 entries are kept. History is cleared when you open or create a project.")
+    status->setToolTip(tr("This session keeps all bookmarks and the latest %1 other entries. Opening or creating a project clears both.")
                            .arg(HistoryModel::maximumEntries));
     layout->addWidget(status);
 
@@ -412,7 +537,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     });
     connect(pause, &QToolButton::clicked, this, [&history] { history.setPaused(!history.isPaused()); });
     connect(clear, &QToolButton::clicked, this, [this, &history] {
-        if (QMessageBox::question(this, tr("Clear history"), tr("Remove all entries from this session?"),
+        const auto message = history.hasBookmarks() ? tr("Remove all entries and bookmarks from this session?")
+                                                    : tr("Remove all entries from this session?");
+        if (QMessageBox::question(this, tr("Clear history"), message,
                                   QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
             history.clearHistory();
     });

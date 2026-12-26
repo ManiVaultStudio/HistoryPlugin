@@ -121,7 +121,20 @@ void HistoryModel::clearHistory()
     _updates = {};
     _nonEmptySelections.clear();
     _runs.clear();
+    _bookmarkCount = 0;
     clear();
+}
+
+void HistoryModel::toggleBookmark(const QModelIndex& index)
+{
+    if (!index.isValid() || index.model() != this || index.parent().isValid())
+        return;
+
+    auto record = index.data(Entry).value<Record>();
+    record.bookmarked = !record.bookmarked;
+    _bookmarkCount += record.bookmarked ? 1 : -1;
+    setData(index, QVariant::fromValue(record), Entry);
+    setData(index, record.bookmarked ? tr("Bookmarked") : QString{}, Qt::AccessibleDescriptionRole);
 }
 
 void HistoryModel::openView(const QString& pluginId, const QString& name)
@@ -546,8 +559,14 @@ QStandardItem* HistoryModel::appendEntry(const QString& icon, const QString& tit
     entry->setData(record.background, Background);
     entry->setData(record.timestamp.toString("HH:mm:ss"), Time);
     setEntry(entry, icon, title, subtitle, details);
-    if (rowCount() >= maximumEntries)
-        removeRow(0);
+    // Keep bookmarks in chronological order outside the ordinary entry limit.
+    // Trim on insertion so removing a bookmark never deletes the row on click.
+    int oldest = 0;
+    while (rowCount() - _bookmarkCount >= maximumEntries) {
+        while (index(oldest, 0).data(Entry).value<Record>().bookmarked)
+            ++oldest;
+        removeRow(oldest);
+    }
     appendRow(entry);
     return entry;
 }

@@ -48,6 +48,7 @@ struct Record {
     QDateTime timestamp;
     Activity activity = Activity::Other;
     bool background = false;
+    bool bookmarked = false;
     Interaction input;
     QString actionId;
     NamedIds plugins, views, datasets;
@@ -71,6 +72,8 @@ public:
     bool isPaused() const { return _paused; }
     void setPaused(bool paused);
     void clearHistory();
+    void toggleBookmark(const QModelIndex& index);
+    bool hasBookmarks() const { return _bookmarkCount > 0; }
     void setActiveView(const QString& id, const QString& name);
     const QString& activeViewId() const { return _activeViewId; }
     const QString& activeViewName() const { return _activeViewName; }
@@ -134,6 +137,7 @@ private:
                   const QString& subtitle, const QStringList& details);
 
     bool _paused = false;
+    int _bookmarkCount = 0;
     quint64 _nextId = 1;
     QString _activeViewId, _activeViewName;
     QHash<QString, ViewData> _viewData;

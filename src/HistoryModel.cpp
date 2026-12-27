@@ -247,11 +247,12 @@ void HistoryModel::addChange(const QString& key, const QString& title, const QSt
 void HistoryModel::addSelection(const QString& datasetId, const QString& name, const QString& type,
                                 int count, const Interaction& input)
 {
-    // Repeated tool notifications for an empty selection are not clears.
+    // An explicit deselection can be the first event after clearing history.
+    // Ignore repeated automatic notifications for an empty selection.
     // Equal nonzero counts, on the other hand, can represent different items.
     if (count > 0)
         _nonEmptySelections.insert(datasetId);
-    else if (!_nonEmptySelections.remove(datasetId))
+    else if (!_nonEmptySelections.remove(datasetId) && input.selectionDatasetId.isEmpty())
         return;
     if (_paused)
         return;
@@ -370,6 +371,7 @@ void HistoryModel::commit(Pending batch)
     const bool wheel = input.kind == Interaction::Kind::Wheel;
     const bool drag = input.kind == Interaction::Kind::Drag;
     const bool directCommand = !batch.commands.isEmpty() && batch.commands.first().key == input.controlId;
+    const auto primary = input.selectionDatasetId.isEmpty() ? selections.cend() : selections.constFind(input.selectionDatasetId);
     const bool cleared = !selections.isEmpty() && std::all_of(selections.cbegin(), selections.cend(),
         [](const Selection& selection) { return selection.count == 0; });
     bool background = !input.sequence && !opened;
@@ -410,10 +412,15 @@ void HistoryModel::commit(Pending batch)
         subtitle = input.plugin;
     } else if (!selections.isEmpty()) {
         record.activity = Activity::Selection;
-        if (directCommand)
+        if (directCommand || primary != selections.cend())
             record.actionId = input.controlId;
         icon = "arrow-pointer";
-        if (selections.size() == 1) {
+        if (primary != selections.cend()) {
+            // Lead with the dataset the user edited, even if linked datasets
+            // reported their results first or contain many more selected items.
+            title = primary->count == 0 ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(primary->count));
+            subtitle = tr("%1 · %2").arg(primary->name, input.plugin);
+        } else if (selections.size() == 1) {
             const auto& selection = selections.first();
             title = cleared ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
             subtitle = tr("%1 (%2)").arg(selection.name, selection.type);
@@ -489,6 +496,8 @@ void HistoryModel::commit(Pending batch)
     }
     if (background && !input.sequence)
         details << tr("No matching input observed");
+    else if (!input.selectionDatasetId.isEmpty())
+        details << tr("Input in · %1").arg(input.plugin);
     else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other &&
              record.views.size() <= 1)
         details << tr("Recent input · %1").arg(input.plugin);
@@ -499,10 +508,15 @@ void HistoryModel::commit(Pending batch)
         if (&change != main)
             details << tr("%1 · %2 → %3 · %4").arg(change.title, change.before, change.after, change.source);
     }
-    for (const auto& selection : selections) {
+    const auto selectionDetail = [](const Selection& selection) {
         const auto count = selection.count == 0 ? tr("Cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
-        details << tr("%1 (%2) · %3").arg(selection.name, selection.type, count);
-    }
+        return tr("%1 (%2) · %3").arg(selection.name, selection.type, count);
+    };
+    if (primary != selections.cend())
+        details << selectionDetail(*primary);
+    for (auto it = selections.cbegin(); it != selections.cend(); ++it)
+        if (it != primary)
+            details << selectionDetail(*it);
     record.background = background;
     associate(record);
     if (record.views.size() > 1) {

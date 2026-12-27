@@ -21,6 +21,7 @@ struct Interaction
     QString pluginId;
     bool isView = false;
     NamedIds dropped;
+    QString selectionDatasetId;
 
     static constexpr int settleMs = 400;
 };

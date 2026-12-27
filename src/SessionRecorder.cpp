@@ -36,6 +36,8 @@
 #include <QThread>
 #include <QToolButton>
 
+#include <utility>
+
 namespace history {
 namespace {
 
@@ -168,6 +170,13 @@ NamedIds datasetRef(const mv::Dataset<>& dataset)
     if (!dataset.isValid())
         return {};
     return {{ dataset->getId(), dataset->getGuiName() }};
+}
+
+// Derived datasets can share the same selection even with different IDs.
+QString selectionId(mv::DatasetImpl* dataset)
+{
+    const auto selection = dataset->getSelection();
+    return selection.isValid() ? selection->getId() : dataset->getId();
 }
 
 WidgetAction* publicControl(WidgetAction* action)
@@ -308,6 +317,55 @@ Interaction SessionRecorder::recentInput(Plugin* owner, WidgetAction* control) c
     return {};
 }
 
+bool SessionRecorder::watchDatasetSelection(QWidget* receiver, QEvent* event)
+{
+    // The widget is hosted by a panel, but its action belongs to a dataset.
+    // Follow the action hierarchy without subscribing to the panel's settings.
+    for (auto* widget = receiver; widget; widget = widget->parentWidget()) {
+        auto* editor = dynamic_cast<WidgetActionViewWidget*>(widget);
+        if (!editor || !editor->getAction())
+            continue;
+        auto* action = editor->getAction();
+        auto* dataset = dynamic_cast<mv::DatasetImpl*>(action);
+        for (auto* parent = action->parent(); parent && !dataset; parent = parent->parent())
+            dataset = dynamic_cast<mv::DatasetImpl*>(parent);
+        if (!dataset || dataset->isAboutToBeRemoved())
+            continue;
+
+        const auto targets = DatasetSelectionTracker::targets(receiver, event, editor);
+        if (targets.isEmpty())
+            return false;
+
+        QString panel = tr("Dataset properties");
+        for (auto* plugin : mv::plugins().getPluginsByType(Type::VIEW)) {
+            auto* view = dynamic_cast<mv::plugin::ViewPlugin*>(plugin);
+            if (view && view->getWidget().isAncestorOf(receiver)) {
+                panel = view->getKind();
+                break;
+            }
+        }
+
+        auto input = _gestures.advance(receiver, event, dataset, panel, action->getId(), true);
+        input.selectionDatasetId = dataset->getId();
+        _sharedControl.clear();
+
+        // Core marks selections dirty synchronously, then broadcasts them on
+        // a later poll. Exclude work already pending before this interaction.
+        _datasetSelections.watch(targets, input, [this] {
+            DatasetSelectionTracker::Pending dirty;
+            if (!recording())
+                return dirty;
+            for (const auto& other : std::as_const(_datasets)) {
+                if (other && other->needsSelectionUpdate() && !other->isAboutToBeRemoved())
+                    dirty.insert(other->getId(), selectionId(other));
+            }
+            return dirty;
+        });
+        return true;
+    }
+    return false;
+}
+
 bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
 {
     // Qt can forward a native drop or shortcut as a non-spontaneous event.
@@ -318,6 +376,7 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
 
     if (!_gestures.accepts(receiver, event))
         return false;
+    _datasetSelections.stopWatching();
     Plugin* owner = nullptr;
     WidgetAction* control = nullptr;
     WidgetAction* shared = nullptr;
@@ -359,7 +418,11 @@ bool SessionRecorder::eventFilter(QObject* receiver, QEvent* event)
 
     if (_attached.contains(owner) && owner->getType() == Type::VIEW)
         _history.setActiveView(owner->getId(), owner->getGuiName());
-    if (!recording() || (!shared && !_attached.contains(owner))) {
+    const bool active = recording();
+    if (active && !shared && !_attached.contains(owner) && receiver->isWidgetType() &&
+        watchDatasetSelection(static_cast<QWidget*>(receiver), event))
+        return false;
+    if (!active || (!shared && !_attached.contains(owner))) {
         // A paused drop can replace an assignment without observable effects.
         // Forget that view's inferred slots, keeping live picker bindings.
         if (type == QEvent::Drop && _history.isPaused() && _attached.contains(owner))
@@ -425,6 +488,7 @@ void SessionRecorder::start()
     const auto resetInput = [this] {
         _gestures.reset();
         _sharedControl.clear();
+        _datasetSelections.reset();
     };
     connect(&_history, &HistoryModel::pausedChanged, this, resetInput);
     connect(&_history, &HistoryModel::modelReset, this, resetInput);
@@ -471,7 +535,7 @@ void SessionRecorder::start()
             [this](const Dataset<>& dataset, const Dataset<>& parent) {
         if (!dataset.isValid() || _shuttingDown)
             return;
-        observeTask(dataset.get());
+        observeDataset(dataset.get());
         if (!recording())
             return;
 
@@ -502,12 +566,22 @@ void SessionRecorder::start()
         if (!dataset.isValid() || dataset->isAboutToBeRemoved())
             return;
 
+        _datasetSelections.stopWatching();
+        auto input = _datasetSelections.pending() ? _datasetSelections.inputFor(selectionId(dataset.get())) : Interaction{};
+        if (!input.sequence)
+            input = recentInput();
         _history.addSelection(dataset->getId(), dataset->getGuiName(), dataset->getDataType().getTypeString(),
-                              dataset->getSelectionSize(), recentInput());
+                              dataset->getSelectionSize(), input);
     });
 
     for (auto* plugin : plugins().getPluginsByTypes())
         attach(plugin);
+
+    // Include datasets already present when the factory starts. Reuse this
+    // registry for selection snapshots without creating handles on every drag.
+    for (const auto& dataset : mv::data().getAllDatasets())
+        if (dataset.isValid() && !_datasets.contains(dataset.get()))
+            observeDataset(dataset.get());
 
     connect(&actions(), &AbstractActionsManager::actionAdded, this, [this](WidgetAction* action) {
         if (QThread::currentThread() != thread() || !_attached.contains(ownerOf(action)))
@@ -542,14 +616,14 @@ void SessionRecorder::attach(Plugin* plugin)
     if (auto* analysis = dynamic_cast<mv::plugin::AnalysisPlugin*>(plugin)) {
         for (const auto& output : analysis->getOutputDatasets())
             if (output.isValid())
-                observeTask(output.get());
+                observeDataset(output.get());
     }
     const auto controls = plugin->findChildren<WidgetAction*>();
     for (auto* action : controls)
         observe(action);
 }
 
-void SessionRecorder::observeTask(mv::DatasetImpl* dataset)
+void SessionRecorder::observeDataset(mv::DatasetImpl* dataset)
 {
     using Status = mv::Task::Status;
     using Outcome = HistoryModel::Outcome;
@@ -573,9 +647,9 @@ void SessionRecorder::observeTask(mv::DatasetImpl* dataset)
 
     if (task.isRunning() || task.isRunningIndeterminate())
         begin(true);
-    if (_outputs.contains(dataset))
+    if (_datasets.contains(dataset))
         return;
-    _outputs.insert(dataset);
+    _datasets.insert(dataset, dataset);
 
     connect(&task, &mv::Task::requestAbort, this, [this, id] { _history.requestStop(id); });
     connect(&task, &mv::Task::statusChanged, this,
@@ -604,7 +678,7 @@ void SessionRecorder::observeTask(mv::DatasetImpl* dataset)
         }
     });
     connect(dataset, &QObject::destroyed, this, [this, dataset, id] {
-        _outputs.remove(dataset);
+        _datasets.remove(dataset);
         _history.finishRun(id, Outcome::Interrupted);
     });
 }

@@ -7,6 +7,7 @@
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFrame>
 #include <QGridLayout>
 #include <QHeaderView>
 #include <QHelpEvent>
@@ -38,10 +39,14 @@ namespace {
 struct Criteria {
     QString view, dataset;
     QSet<Activity> excluded;
+    bool bookmarksOnly = false;
     bool background = false;
     bool follow = false;
 
-    bool active() const { return follow || !view.isEmpty() || !dataset.isEmpty() || !excluded.isEmpty() || background; }
+    bool active() const
+    {
+        return follow || !view.isEmpty() || !dataset.isEmpty() || bookmarksOnly || !excluded.isEmpty() || background;
+    }
 };
 
 class HistoryFilter final : public QSortFilterProxyModel
@@ -68,7 +73,8 @@ protected:
     {
         if (!parent.isValid()) {
             const auto entry = sourceModel()->index(row, 0).data(HistoryModel::Entry).value<Record>();
-            if ((!_criteria.background && entry.background) || _criteria.excluded.contains(entry.activity) ||
+            if ((_criteria.bookmarksOnly && !entry.bookmarked) ||
+                (!_criteria.background && entry.background) || _criteria.excluded.contains(entry.activity) ||
                 (!_criteria.view.isEmpty() && !entry.views.contains(_criteria.view)) ||
                 (!_criteria.dataset.isEmpty() && !entry.datasets.contains(_criteria.dataset)))
                 return false;
@@ -154,10 +160,18 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     grid->addWidget(datasetLabel, 1, 0);
     grid->addWidget(datasets, 1, 1, 1, 2);
 
+    auto* bookmarksOnly = new QCheckBox(QObject::tr("Bookmarks only"), content);
+    bookmarksOnly->setToolTip(QObject::tr("Show only bookmarked entries."));
+    grid->addWidget(bookmarksOnly, 2, 0, 1, 3);
+    auto* separator = new QFrame(content);
+    separator->setFrameShape(QFrame::HLine);
+    separator->setFrameShadow(QFrame::Sunken);
+    grid->addWidget(separator, 3, 0, 1, 3);
+
     auto* all = new QCheckBox(QObject::tr("All activities"), content);
     all->setToolTip(QObject::tr("Select or clear all activity categories."));
     all->setChecked(true);
-    grid->addWidget(all, 2, 0, 1, 3);
+    grid->addWidget(all, 4, 0, 1, 3);
     struct ActivityOption {
         Activity category;
         QString label, toolTip;
@@ -171,12 +185,13 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
         {Activity::Other, QObject::tr("Other"), QObject::tr("Dimension changes, visual settings and other commands.")}
     };
     QMap<Activity, QCheckBox*> activities;
+    const int firstActivityRow = grid->rowCount();
     int i = 0;
     for (const auto& [category, label, toolTip] : options) {
         auto* box = new QCheckBox(label, content);
         box->setToolTip(toolTip);
         box->setChecked(true);
-        grid->addWidget(box, 3 + i / 2, i % 2 ? 2 : 0, 1, i % 2 ? 1 : 2);
+        grid->addWidget(box, firstActivityRow + i / 2, i % 2 ? 2 : 0, 1, i % 2 ? 1 : 2);
         activities.insert(category, box);
         ++i;
     }
@@ -196,6 +211,7 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
         criteria.follow = views->currentIndex() == 1;
         criteria.view = criteria.follow ? history.activeViewId() : views->currentData().toString();
         criteria.dataset = datasets->currentData().toString();
+        criteria.bookmarksOnly = bookmarksOnly->isChecked();
         criteria.background = background->isChecked();
         for (auto it = activities.cbegin(); it != activities.cend(); ++it)
             if (!it.value()->isChecked())
@@ -204,11 +220,13 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
                            criteria.excluded.size() == activities.size() ? Qt::Unchecked : Qt::PartiallyChecked);
         reset->setEnabled(criteria.active());
         button->setChecked(criteria.active());
-        QStringList summary{ QObject::tr("Filter by view, dataset or activity.") };
+        QStringList summary{ QObject::tr("Filter by view, dataset, bookmarks or activity.") };
         if (views->currentIndex() > 0)
             summary << views->currentText();
         if (datasets->currentIndex() > 0)
             summary << datasets->currentText();
+        if (criteria.bookmarksOnly)
+            summary << bookmarksOnly->text();
         if (!criteria.excluded.isEmpty())
             summary << QObject::tr("Hidden categories · %1").arg(criteria.excluded.size());
         if (criteria.background)
@@ -226,6 +244,7 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     const auto clear = [=] {
         views->setCurrentIndex(0);
         datasets->setCurrentIndex(0);
+        bookmarksOnly->setChecked(false);
         for (auto* box : activities)
             box->setChecked(true);
         background->setChecked(false);
@@ -235,6 +254,7 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     QObject::connect(&history, &HistoryModel::modelReset, menu, clear);
     QObject::connect(views, &QComboBox::activated, menu, apply);
     QObject::connect(datasets, &QComboBox::activated, menu, apply);
+    QObject::connect(bookmarksOnly, &QCheckBox::clicked, menu, apply);
     QObject::connect(background, &QCheckBox::clicked, menu, apply);
     for (auto* box : activities)
         QObject::connect(box, &QCheckBox::clicked, menu, apply);

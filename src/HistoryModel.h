@@ -49,6 +49,7 @@ struct Record {
     Activity activity = Activity::Other;
     bool background = false;
     bool bookmarked = false;
+    QString annotation;
     Interaction input;
     QString actionId;
     NamedIds plugins, views, datasets;
@@ -64,7 +65,7 @@ class HistoryModel final : public QStandardItemModel
     Q_OBJECT
 
 public:
-    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText, Background, Entry };
+    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText, Background, Entry, AnnotationRow };
     enum class Outcome { Finished, Aborted, Interrupted, Paused };
     static constexpr int maximumEntries = 5000;
 
@@ -73,7 +74,9 @@ public:
     void setPaused(bool paused);
     void clearHistory();
     void toggleBookmark(const QModelIndex& index);
+    void setAnnotation(const QModelIndex& index, const QString& text);
     bool hasBookmarks() const { return _bookmarkCount > 0; }
+    bool hasAnnotations() const { return _annotationCount > 0; }
     void setActiveView(const QString& id, const QString& name);
     const QString& activeViewId() const { return _activeViewId; }
     const QString& activeViewName() const { return _activeViewName; }
@@ -138,6 +141,7 @@ private:
 
     bool _paused = false;
     int _bookmarkCount = 0;
+    int _annotationCount = 0;
     quint64 _nextId = 1;
     QString _activeViewId, _activeViewName;
     QHash<QString, ViewData> _viewData;

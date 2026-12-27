@@ -122,6 +122,7 @@ void HistoryModel::clearHistory()
     _nonEmptySelections.clear();
     _runs.clear();
     _bookmarkCount = 0;
+    _annotationCount = 0;
     clear();
 }
 
@@ -131,10 +132,45 @@ void HistoryModel::toggleBookmark(const QModelIndex& index)
         return;
 
     auto record = index.data(Entry).value<Record>();
+    // The caller must explicitly remove the annotation before unbookmarking.
+    if (!record.annotation.isEmpty())
+        return;
     record.bookmarked = !record.bookmarked;
     _bookmarkCount += record.bookmarked ? 1 : -1;
     setData(index, QVariant::fromValue(record), Entry);
     setData(index, record.bookmarked ? tr("Bookmarked") : QString{}, Qt::AccessibleDescriptionRole);
+}
+
+void HistoryModel::setAnnotation(const QModelIndex& index, const QString& text)
+{
+    if (!index.isValid() || index.model() != this || index.parent().isValid())
+        return;
+
+    auto record = index.data(Entry).value<Record>();
+    const auto annotation = text.trimmed();
+    if (!record.bookmarked || record.annotation == annotation)
+        return;
+
+    const bool adding = record.annotation.isEmpty();
+    record.annotation = annotation;
+    auto* entry = itemFromIndex(index);
+    entry->setData(QVariant::fromValue(record), Entry);
+    entry->setData(annotation.isEmpty() ? tr("Bookmarked") : tr("Bookmarked. Annotation: %1").arg(annotation),
+                   Qt::AccessibleDescriptionRole);
+
+    // Give even an entry without activity details an expandable, plain-text note.
+    if (adding) {
+        ++_annotationCount;
+        auto* note = new QStandardItem(annotation);
+        note->setEditable(false);
+        note->setData(true, AnnotationRow);
+        entry->insertRow(0, note);
+    } else if (annotation.isEmpty()) {
+        --_annotationCount;
+        entry->removeRow(0);
+    } else {
+        entry->child(0)->setText(annotation);
+    }
 }
 
 void HistoryModel::openView(const QString& pluginId, const QString& name)
@@ -585,8 +621,9 @@ void HistoryModel::setEntry(QStandardItem* entry, const QString& icon, const QSt
     entry->setToolTip("<qt>" + text.toHtmlEscaped().replace('\n', "<br>") + "</qt>");
 
     // Keep an expanded analysis row open while its status and details change.
+    const int firstDetail = record.annotation.isEmpty() ? 0 : 1;
     for (int i = 0; i < details.size(); ++i) {
-        auto* child = entry->child(i);
+        auto* child = entry->child(firstDetail + i);
         const auto& detail = details.at(i);
         if (child && child->text() == detail)
             continue;

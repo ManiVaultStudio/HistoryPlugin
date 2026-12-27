@@ -5,6 +5,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QGridLayout>
 #include <QHeaderView>
 #include <QHelpEvent>
@@ -14,11 +16,13 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
+#include <QTextLayout>
 #include <QToolButton>
 #include <QToolTip>
 #include <QTreeView>
@@ -276,6 +280,11 @@ QString bookmarkAction(const QModelIndex& index)
     return bookmarked(index) ? QObject::tr("Remove bookmark") : QObject::tr("Add bookmark");
 }
 
+QString annotationAction(const Record& record)
+{
+    return record.annotation.isEmpty() ? QObject::tr("Add annotation") : QObject::tr("Edit annotation");
+}
+
 class HistoryTree final : public QTreeView
 {
 public:
@@ -285,6 +294,16 @@ public:
         setModel(filter);
         setMouseTracking(true);
         viewport()->setAttribute(Qt::WA_Hover);
+        const auto updatePreview = [this](const QModelIndex& index) {
+            if (!index.data(HistoryModel::Entry).value<Record>().annotation.isEmpty())
+                scheduleDelayedItemsLayout();
+        };
+        connect(this, &QTreeView::expanded, this, updatePreview);
+        connect(this, &QTreeView::collapsed, this, updatePreview);
+        connect(header(), &QHeaderView::sectionResized, this, [this] {
+            if (_history.hasAnnotations())
+                scheduleDelayedItemsLayout();
+        });
     }
 
 protected:
@@ -304,10 +323,11 @@ protected:
     {
         if (event->button() == Qt::LeftButton && _pressed.isValid()) {
             const auto index = starAt(event->position().toPoint());
-            if (index == _pressed)
-                _history.toggleBookmark(_filter->mapToSource(index));
+            const bool clicked = index == _pressed;
             _pressed = QModelIndex{};
             event->accept();
+            if (clicked)
+                toggleBookmark(_filter->mapToSource(index));
             return;
         }
         QTreeView::mouseReleaseEvent(event);
@@ -325,14 +345,23 @@ protected:
     void contextMenuEvent(QContextMenuEvent* event) override
     {
         const bool keyboard = event->reason() == QContextMenuEvent::Keyboard;
-        const auto index = keyboard ? currentIndex() : indexAt(event->pos());
+        auto index = keyboard ? currentIndex() : indexAt(event->pos());
+        if (index.data(HistoryModel::AnnotationRow).toBool())
+            index = index.parent();
         if (!index.isValid() || index.parent().isValid())
             return;
 
         const QPersistentModelIndex source = _filter->mapToSource(index);
         auto* menu = new QMenu(this);
         menu->setAttribute(Qt::WA_DeleteOnClose);
-        menu->addAction(bookmarkAction(index), this, [this, source] { _history.toggleBookmark(source); });
+        menu->addAction(bookmarkAction(index), this, [this, source] { toggleBookmark(source); });
+        const auto record = source.data(HistoryModel::Entry).value<Record>();
+        if (record.bookmarked) {
+            menu->addSeparator();
+            menu->addAction(annotationAction(record) + QStringLiteral("…"), this, [this, source] { editAnnotation(source); });
+            if (!record.annotation.isEmpty())
+                menu->addAction(tr("Remove annotation"), this, [this, source] { removeAnnotation(source, false); });
+        }
         menu->popup(keyboard ? viewport()->mapToGlobal(visualRect(index).center()) : event->globalPos());
     }
 
@@ -351,6 +380,66 @@ protected:
     }
 
 private:
+    void toggleBookmark(const QPersistentModelIndex& source)
+    {
+        if (!source.data(HistoryModel::Entry).value<Record>().annotation.isEmpty())
+            removeAnnotation(source, true);
+        else
+            _history.toggleBookmark(source);
+    }
+
+    void removeAnnotation(const QPersistentModelIndex& source, bool removeBookmark)
+    {
+        const auto title = removeBookmark ? tr("Remove bookmark") : tr("Remove annotation");
+        const auto message = removeBookmark ? tr("Remove this bookmark and its annotation?")
+                                            : tr("Remove this annotation and keep the bookmark?");
+        if (QMessageBox::question(this, title, message, QMessageBox::Yes | QMessageBox::Cancel,
+                                  QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+
+        _history.setAnnotation(source, {});
+        if (removeBookmark)
+            _history.toggleBookmark(source);
+    }
+
+    void editAnnotation(const QPersistentModelIndex& source)
+    {
+        const auto record = source.data(HistoryModel::Entry).value<Record>();
+        if (!record.bookmarked)
+            return;
+
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(annotationAction(record));
+        auto* layout = new QVBoxLayout(dialog);
+        auto* label = new QLabel(dialog);
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        label->setText(QStringList{ source.data().toString(), source.data(HistoryModel::Subtitle).toString() }
+                           .join('\n').trimmed());
+        layout->addWidget(label);
+        auto* editor = new QPlainTextEdit(dialog);
+        editor->setAccessibleName(tr("Annotation"));
+        editor->setPlainText(record.annotation);
+        layout->addWidget(editor);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
+        layout->addWidget(buttons);
+
+        auto* save = buttons->button(QDialogButtonBox::Save);
+        const auto updateSave = [editor, save] { save->setEnabled(!editor->toPlainText().trimmed().isEmpty()); };
+        connect(editor, &QPlainTextEdit::textChanged, dialog, updateSave);
+        updateSave();
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+        connect(&_history, &HistoryModel::modelReset, dialog, &QDialog::reject);
+        connect(dialog, &QDialog::accepted, this, [this, source, editor] {
+            _history.setAnnotation(source, editor->toPlainText());
+        });
+        dialog->resize(380, 210);
+        editor->setFocus();
+        dialog->open();
+    }
+
     QModelIndex starAt(const QPoint& pos) const
     {
         const auto index = indexAt(pos);
@@ -364,24 +453,31 @@ private:
     QPersistentModelIndex _pressed;
 };
 
-// Two lines keep the action and its result readable in a narrow dock.
-// Expanded detail rows use the ordinary Qt delegate.
+// Only annotated entries need a third line. Expanding one replaces that
+// preview with the complete note above the ordinary activity details.
 class EntryDelegate final : public QStyledItemDelegate
 {
 public:
-    EntryDelegate(HistoryWidget::IconProvider icon, QObject* parent) :
-        QStyledItemDelegate(parent), _icon(icon) {}
+    EntryDelegate(HistoryWidget::IconProvider icon, QTreeView* tree) :
+        QStyledItemDelegate(tree), _tree(tree), _icon(icon) {}
 
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
+        if (index.data(HistoryModel::AnnotationRow).toBool()) {
+            const int width = _tree->columnWidth(0) - 2 * _tree->indentation() - noteMargins.left() - noteMargins.right();
+            return { 160, layoutNote(index, option.font, width) + noteMargins.top() + noteMargins.bottom() };
+        }
         if (index.parent().isValid())
             return QStyledItemDelegate::sizeHint(option, index) + QSize(0, 4);
-        return { 160, 2 * option.fontMetrics.height() + 12 };
+        const int lineHeight = option.fontMetrics.height();
+        const bool preview = !index.data(HistoryModel::Entry).value<Record>().annotation.isEmpty() && !_tree->isExpanded(index);
+        return { 160, 2 * lineHeight + 12 + (preview ? lineHeight + 3 : 0) };
     }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
-        if (index.parent().isValid()) {
+        const bool note = index.data(HistoryModel::AnnotationRow).toBool();
+        if (index.parent().isValid() && !note) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
@@ -396,7 +492,19 @@ public:
         painter->setClipRect(row.rect);
         const auto selected = row.state.testFlag(QStyle::State_Selected);
         const auto foreground = row.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
+        const auto color = row.palette.base().color().lightness() < 128 ? QColor("#ffca55") : QColor("#ad6700");
         painter->setPen(foreground);
+        painter->setFont(row.font);
+        const auto drawMarker = [&](const QRect& rect) {
+            painter->fillRect(rect.left() - 8, rect.top() + 1, 2, rect.height() - 2, selected ? foreground : color);
+        };
+        if (note) {
+            const auto rect = row.rect.marginsRemoved(noteMargins);
+            drawMarker(rect);
+            layoutNote(index, row.font, rect.width(), painter, rect.topLeft());
+            painter->restore();
+            return;
+        }
 
         const int lineHeight = row.fontMetrics.height();
         const auto bounds = row.rect.adjusted(4, 5, -8, -5);
@@ -407,7 +515,8 @@ public:
         _icons[iconName].paint(painter, iconRect,
                                Qt::AlignCenter, selected ? QIcon::Selected : QIcon::Normal);
 
-        const bool marked = bookmarked(index);
+        const auto record = index.data(HistoryModel::Entry).value<Record>();
+        const bool marked = record.bookmarked;
         if (marked || selected || row.state.testFlag(QStyle::State_MouseOver)) {
             const auto center = QRectF(bookmarkRect(row.rect, lineHeight)).center();
             QPolygonF star;
@@ -415,7 +524,6 @@ public:
                 const auto radius = lineHeight * (i % 2 ? 0.21 : 0.46);
                 star << center + QLineF::fromPolar(radius, 90 - i * 36).p2();
             }
-            const auto color = row.palette.base().color().lightness() < 128 ? QColor("#ffca55") : QColor("#ad6700");
             painter->save();
             painter->setRenderHint(QPainter::Antialiasing);
             painter->setPen(QPen(selected || !marked ? foreground : color, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -447,10 +555,41 @@ public:
         const auto subtitle = index.data(HistoryModel::Subtitle).toString();
         painter->drawText(line.translated(0, lineHeight + 2), Qt::AlignLeft | Qt::AlignVCenter,
                           row.fontMetrics.elidedText(subtitle, Qt::ElideRight, width));
+        if (!record.annotation.isEmpty() && !_tree->isExpanded(index)) {
+            painter->setOpacity(1);
+            const auto preview = line.translated(0, 2 * lineHeight + 5);
+            drawMarker(preview);
+            painter->drawText(preview, Qt::AlignLeft | Qt::AlignVCenter,
+                              row.fontMetrics.elidedText(record.annotation.simplified(), Qt::ElideRight, width));
+        }
         painter->restore();
     }
 
 private:
+    // Measure and paint with the same wrapping, including explicit line
+    // breaks and long identifiers that cannot fit on a single line.
+    static int layoutNote(const QModelIndex& index, const QFont& font, int width,
+                          QPainter* painter = nullptr, const QPoint& origin = {})
+    {
+        QTextLayout layout(index.data().toString().replace('\n', QChar::LineSeparator), font);
+        QTextOption options;
+        options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        layout.setTextOption(options);
+        qreal height = 0;
+        layout.beginLayout();
+        for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
+            line.setLineWidth(qMax(1, width));
+            line.setPosition(QPointF(0, height));
+            height += line.height();
+        }
+        layout.endLayout();
+        if (painter)
+            layout.draw(painter, origin);
+        return qCeil(height);
+    }
+
+    static constexpr QMargins noteMargins{ 12, 4, 8, 4 };
+    QTreeView* _tree;
     HistoryWidget::IconProvider _icon;
     mutable QHash<QString, QIcon> _icons;
 };
@@ -506,7 +645,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     layout->addWidget(pages, 1);
 
     auto* status = new QLabel(this);
-    status->setToolTip(tr("This session keeps all bookmarks and the latest %1 other entries. Opening or creating a project clears both.")
+    status->setToolTip(tr("This session keeps all bookmarks, their annotations and the latest %1 other entries. Opening or creating a project clears them.")
                            .arg(HistoryModel::maximumEntries));
     layout->addWidget(status);
 
@@ -537,8 +676,9 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     });
     connect(pause, &QToolButton::clicked, this, [&history] { history.setPaused(!history.isPaused()); });
     connect(clear, &QToolButton::clicked, this, [this, &history] {
-        const auto message = history.hasBookmarks() ? tr("Remove all entries and bookmarks from this session?")
-                                                    : tr("Remove all entries from this session?");
+        const auto message = history.hasAnnotations() ? tr("Remove all entries, bookmarks and annotations from this session?") :
+                             history.hasBookmarks() ? tr("Remove all entries and bookmarks from this session?") :
+                                                      tr("Remove all entries from this session?");
         if (QMessageBox::question(this, tr("Clear history"), message,
                                   QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
             history.clearHistory();

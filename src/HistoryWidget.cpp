@@ -27,6 +27,7 @@
 #include <QToolButton>
 #include <QToolTip>
 #include <QTreeView>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
@@ -43,10 +44,11 @@ struct Criteria {
     bool background = false;
     bool follow = false;
 
-    bool active() const
+    bool restricted() const
     {
-        return follow || !view.isEmpty() || !dataset.isEmpty() || bookmarksOnly || !excluded.isEmpty() || background;
+        return follow || !view.isEmpty() || !dataset.isEmpty() || bookmarksOnly || !excluded.isEmpty();
     }
+    bool active() const { return restricted() || background; }
 };
 
 class HistoryFilter final : public QSortFilterProxyModel
@@ -55,6 +57,8 @@ public:
     using QSortFilterProxyModel::QSortFilterProxyModel;
 
     bool active() const { return _criteria.active(); }
+    bool canJump() const { return _criteria.restricted() || !filterRegularExpression().pattern().isEmpty(); }
+
     void apply(const Criteria& criteria)
     {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
@@ -123,8 +127,9 @@ void fillChoices(QComboBox* box, const NamedIds& names, int fixedRows)
     }
 }
 
-void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* filter,
-                    const std::function<void()>& refresh)
+// Return the same reset operation for Jump, preserving background visibility.
+std::function<void()> installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* filter,
+                                     const std::function<void()>& refresh)
 {
     auto* menu = new QMenu(button);
     auto* content = new QWidget(menu);
@@ -241,14 +246,17 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
         if (views->currentIndex() == 1)
             apply();
     };
-    const auto clear = [=] {
+    const auto clearRestrictions = [=] {
         views->setCurrentIndex(0);
         datasets->setCurrentIndex(0);
         bookmarksOnly->setChecked(false);
         for (auto* box : activities)
             box->setChecked(true);
-        background->setChecked(false);
         apply();
+    };
+    const auto clear = [=] {
+        background->setChecked(false);
+        clearRestrictions();
     };
     QObject::connect(&history, &HistoryModel::activeViewChanged, menu, follow);
     QObject::connect(&history, &HistoryModel::modelReset, menu, clear);
@@ -282,6 +290,7 @@ void installFilters(QToolButton* button, HistoryModel& history, HistoryFilter* f
     });
     follow();
     apply();
+    return clearRestrictions;
 }
 
 // Align the star with the title and the activity icon with the subtitle.
@@ -324,6 +333,45 @@ public:
             if (_history.hasAnnotations())
                 scheduleDelayedItemsLayout();
         });
+
+        _highlight.setDuration(1800);
+        _highlight.setStartValue(1.0);
+        _highlight.setKeyValueAt(0.65, 1.0);
+        _highlight.setEndValue(0.0);
+        connect(&_highlight, &QVariantAnimation::valueChanged, this, [this] {
+            if (_destination.isValid())
+                update(_destination);
+        });
+
+        // A jump near the end may leave the scrollbar at its maximum.
+        // Resume following the bottom once the user navigates again.
+        const auto leaveDestination = [this] {
+            if (_destination.isValid()) {
+                update(_destination);
+                _destination = QModelIndex{};
+            }
+        };
+        connect(verticalScrollBar(), &QScrollBar::actionTriggered, this, leaveDestination);
+        connect(selectionModel(), &QItemSelectionModel::currentChanged, this, leaveDestination);
+        connect(filter, &QAbstractItemModel::rowsInserted, this, [this] {
+            const auto* bar = verticalScrollBar();
+            if (!_destination.isValid() && _highlight.state() != QAbstractAnimation::Running && bar->value() == bar->maximum())
+                scrollToBottom();
+        });
+    }
+
+    void setupFilters(QToolButton* button, QLineEdit* search, const std::function<void()>& refresh)
+    {
+        const auto clearRestrictions = installFilters(button, _history, _filter, refresh);
+        _showTimeline = [search, clearRestrictions] {
+            search->clear();
+            clearRestrictions();
+        };
+    }
+
+    qreal highlight(const QModelIndex& index) const
+    {
+        return index == _destination ? _highlight.currentValue().toReal() : 0.0;
     }
 
 protected:
@@ -374,6 +422,10 @@ protected:
         const QPersistentModelIndex source = _filter->mapToSource(index);
         auto* menu = new QMenu(this);
         menu->setAttribute(Qt::WA_DeleteOnClose);
+        if (_filter->canJump()) {
+            menu->addAction(tr("Jump to entry"), this, [this, source] { jumpToEntry(source); });
+            menu->addSeparator();
+        }
         menu->addAction(bookmarkAction(index), this, [this, source] { toggleBookmark(source); });
         const auto record = source.data(HistoryModel::Entry).value<Record>();
         if (record.bookmarked) {
@@ -400,6 +452,25 @@ protected:
     }
 
 private:
+    void jumpToEntry(const QPersistentModelIndex& source)
+    {
+        if (!source.isValid())
+            return;
+
+        _highlight.stop();
+        _highlight.start();
+        _showTimeline();
+        const auto index = _filter->mapFromSource(source);
+        if (!index.isValid())
+            return;
+
+        setFocus(Qt::OtherFocusReason);
+        selectionModel()->setCurrentIndex(index, QItemSelectionModel::Clear);
+        scrollTo(index, QAbstractItemView::PositionAtCenter);
+        _destination = index;
+        update(_destination);
+    }
+
     void toggleBookmark(const QPersistentModelIndex& source)
     {
         if (!source.data(HistoryModel::Entry).value<Record>().annotation.isEmpty())
@@ -470,6 +541,9 @@ private:
 
     HistoryModel& _history;
     HistoryFilter* _filter;
+    std::function<void()> _showTimeline;
+    QVariantAnimation _highlight;
+    QPersistentModelIndex _destination;
     QPersistentModelIndex _pressed;
 };
 
@@ -478,7 +552,7 @@ private:
 class EntryDelegate final : public QStyledItemDelegate
 {
 public:
-    EntryDelegate(HistoryWidget::IconProvider icon, QTreeView* tree) :
+    EntryDelegate(HistoryWidget::IconProvider icon, HistoryTree* tree) :
         QStyledItemDelegate(tree), _tree(tree), _icon(icon) {}
 
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
@@ -510,6 +584,13 @@ public:
 
         painter->save();
         painter->setClipRect(row.rect);
+        if (const auto opacity = _tree->highlight(index); opacity > 0) {
+            painter->setOpacity(0.24 * opacity);
+            painter->fillRect(row.rect, row.palette.highlight());
+            painter->setOpacity(opacity);
+            painter->fillRect(row.rect.left(), row.rect.top(), 3, row.rect.height(), row.palette.highlight());
+            painter->setOpacity(1);
+        }
         const auto selected = row.state.testFlag(QStyle::State_Selected);
         const auto foreground = row.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
         const auto color = row.palette.base().color().lightness() < 128 ? QColor("#ffca55") : QColor("#ad6700");
@@ -609,7 +690,7 @@ private:
     }
 
     static constexpr QMargins noteMargins{ 12, 4, 8, 4 };
-    QTreeView* _tree;
+    HistoryTree* _tree;
     HistoryWidget::IconProvider _icon;
     mutable QHash<QString, QIcon> _icons;
 };
@@ -689,7 +770,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
         status->setText(tr("%1  ·  %2").arg(paused ? tr("Paused") : tr("This session"), count));
     };
 
-    installFilters(filters, history, filter, refresh);
+    tree->setupFilters(filters, search, refresh);
     connect(search, &QLineEdit::textChanged, this, [filter, refresh](const QString& text) {
         filter->setFilterFixedString(text.trimmed());
         refresh();
@@ -712,12 +793,6 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     connect(filter, &QAbstractItemModel::rowsRemoved, this, refresh);
     connect(filter, &QAbstractItemModel::rowsInserted, this, refresh);
 
-    // Stay on the latest entry unless the user has scrolled back to read earlier steps.
-    connect(filter, &QAbstractItemModel::rowsInserted, tree, [tree] {
-        const auto* bar = tree->verticalScrollBar();
-        if (bar->value() == bar->maximum())
-            tree->scrollToBottom();
-    });
     refreshPause(history.isPaused());
     refresh();
     tree->scrollToBottom();

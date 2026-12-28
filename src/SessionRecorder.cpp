@@ -6,6 +6,7 @@
 #include <AbstractPluginManager.h>
 #include <AbstractProjectManager.h>
 #include <AnalysisPlugin.h>
+#include <ClusterData/ClusterData.h>
 #include <CoreInterface.h>
 #include <DatasetTask.h>
 #include <DatasetsMimeData.h>
@@ -177,6 +178,15 @@ QString selectionId(mv::DatasetImpl* dataset)
 {
     const auto selection = dataset->getSelection();
     return selection.isValid() ? selection->getId() : dataset->getId();
+}
+
+std::optional<ClusterSelection> selectedClusters(mv::DatasetImpl* dataset)
+{
+    auto* clusters = dynamic_cast<Clusters*>(dataset);
+    if (!clusters || clusters->isAboutToBeRemoved() || !clusters->getSelection().isValid())
+        return std::nullopt;
+
+    return ClusterSelection::snapshot(std::as_const(*clusters).getClusters(), clusters->getSelectionIndices());
 }
 
 WidgetAction* publicControl(WidgetAction* action)
@@ -360,7 +370,7 @@ bool SessionRecorder::watchDatasetSelection(QWidget* receiver, QEvent* event)
                     dirty.insert(other->getId(), selectionId(other));
             }
             return dirty;
-        });
+        }, [guard = QPointer<mv::DatasetImpl>(dataset)] { return selectedClusters(guard); });
         return true;
     }
     return false;
@@ -567,11 +577,14 @@ void SessionRecorder::start()
             return;
 
         _datasetSelections.stopWatching();
-        auto input = _datasetSelections.pending() ? _datasetSelections.inputFor(selectionId(dataset.get())) : Interaction{};
-        if (!input.sequence)
-            input = recentInput();
+        DatasetSelectionTracker::Match match;
+        if (_datasetSelections.pending())
+            match = _datasetSelections.matchFor(selectionId(dataset.get()), dataset->getId(),
+                                                 [&] { return selectedClusters(dataset.get()); });
+        if (!match.input.sequence)
+            match.input = recentInput();
         _history.addSelection(dataset->getId(), dataset->getGuiName(), dataset->getDataType().getTypeString(),
-                              dataset->getSelectionSize(), input);
+                              dataset->getSelectionSize(), match.input, match.clusters);
     });
 
     for (auto* plugin : plugins().getPluginsByTypes())

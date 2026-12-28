@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Interaction.h"
+#include "ClusterSelection.h"
 
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -35,6 +35,7 @@ struct Change {
 struct Selection {
     QString name, type;
     int count;
+    std::optional<ClusterSelection> clusters;
 };
 
 struct Command {
@@ -66,7 +67,7 @@ class HistoryModel final : public QStandardItemModel
     Q_OBJECT
 
 public:
-    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText, Background, Entry, AnnotationRow };
+    enum Role { Subtitle = Qt::UserRole + 1, Time, IconName, SearchText, Background, Entry, AnnotationRow, WrappedDetail };
     enum class Outcome { Finished, Aborted, Interrupted, Paused };
     static constexpr int maximumEntries = 5000;
 
@@ -96,7 +97,7 @@ public:
                    const Context& context = {}, Setting setting = Setting::Parameter,
                    const QString& beforeId = {}, const QString& afterId = {});
     void addSelection(const QString& datasetId, const QString& name, const QString& type,
-                      int count, const Interaction& input = {});
+                      int count, const Interaction& input = {}, std::optional<ClusterSelection> clusters = {});
     void addCommand(const QString& key, const QString& title, const QString& source,
                     const Interaction& input, const Context& context = {});
     void flush();

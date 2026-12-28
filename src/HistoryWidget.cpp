@@ -331,8 +331,7 @@ public:
         connect(this, &QTreeView::expanded, this, updatePreview);
         connect(this, &QTreeView::collapsed, this, updatePreview);
         connect(header(), &QHeaderView::sectionResized, this, [this] {
-            if (_history.hasAnnotations())
-                scheduleDelayedItemsLayout();
+            scheduleDelayedItemsLayout();
         });
 
         _highlight.setDuration(1800);
@@ -558,9 +557,11 @@ public:
 
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
-        if (index.data(HistoryModel::AnnotationRow).toBool()) {
-            const int width = _tree->columnWidth(0) - 2 * _tree->indentation() - noteMargins.left() - noteMargins.right();
-            return { 160, layoutNote(index, option.font, width) + noteMargins.top() + noteMargins.bottom() };
+        const bool note = index.data(HistoryModel::AnnotationRow).toBool();
+        if (note || index.data(HistoryModel::WrappedDetail).toBool()) {
+            const auto margins = note ? noteMargins : detailMargins;
+            const int width = _tree->columnWidth(0) - 2 * _tree->indentation() - margins.left() - margins.right();
+            return { 160, layoutText(index, option.font, width) + margins.top() + margins.bottom() };
         }
         if (index.parent().isValid())
             return QStyledItemDelegate::sizeHint(option, index) + QSize(0, 4);
@@ -572,7 +573,8 @@ public:
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
         const bool note = index.data(HistoryModel::AnnotationRow).toBool();
-        if (index.parent().isValid() && !note) {
+        const bool wrapped = index.data(HistoryModel::WrappedDetail).toBool();
+        if (index.parent().isValid() && !note && !wrapped) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
@@ -600,10 +602,11 @@ public:
         const auto drawMarker = [&](const QRect& rect) {
             painter->fillRect(rect.left() - 8, rect.top() + 1, 2, rect.height() - 2, selected ? foreground : color);
         };
-        if (note) {
-            const auto rect = row.rect.marginsRemoved(noteMargins);
-            drawMarker(rect);
-            layoutNote(index, row.font, rect.width(), painter, rect.topLeft());
+        if (note || wrapped) {
+            const auto rect = row.rect.marginsRemoved(note ? noteMargins : detailMargins);
+            if (note)
+                drawMarker(rect);
+            layoutText(index, row.font, rect.width(), painter, rect.topLeft());
             painter->restore();
             return;
         }
@@ -670,7 +673,7 @@ public:
 private:
     // Measure and paint with the same wrapping, including explicit line
     // breaks and long identifiers that cannot fit on a single line.
-    static int layoutNote(const QModelIndex& index, const QFont& font, int width,
+    static int layoutText(const QModelIndex& index, const QFont& font, int width,
                           QPainter* painter = nullptr, const QPoint& origin = {})
     {
         QTextLayout layout(index.data().toString().replace('\n', QChar::LineSeparator), font);
@@ -691,6 +694,7 @@ private:
     }
 
     static constexpr QMargins noteMargins{ 12, 4, 8, 4 };
+    static constexpr QMargins detailMargins{ 4, 2, 4, 2 };
     HistoryTree* _tree;
     HistoryWidget::IconProvider _icon;
     mutable QHash<QString, QIcon> _icons;

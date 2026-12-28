@@ -18,6 +18,27 @@ QString elapsedText(qint64 milliseconds)
     return QObject::tr("%1 min %2 s").arg(milliseconds / 60000).arg(milliseconds / 1000 % 60);
 }
 
+// Each entry describes the resulting selection, even when earlier entries
+// are hidden by a filter or omitted from a bookmark export.
+QString clusterTitle(const Selection& selection, QStringList& details)
+{
+    if (selection.count == 0)
+        return QObject::tr("Selection cleared");
+
+    const auto& names = selection.clusters->names;
+    if (selection.count == 1)
+        return names.isEmpty() ? QObject::tr("Selected 1 cluster") : QObject::tr("Selected %1").arg(names.first());
+
+    if (std::cmp_greater(selection.count, ClusterSelection::maximumNamedClusters)) {
+        details << QObject::tr("Names hidden above %1").arg(ClusterSelection::maximumNamedClusters);
+    } else if (!names.isEmpty()) {
+        auto labels = names.values();
+        labels.sort(Qt::CaseInsensitive);
+        details << QObject::tr("Selected · %1").arg(labels.join(", "));
+    }
+    return QObject::tr("Selected %1 clusters").arg(QLocale().toString(selection.count));
+}
+
 } // namespace
 
 QString activityLabel(Activity activity)
@@ -258,7 +279,7 @@ void HistoryModel::addChange(const QString& key, const QString& title, const QSt
 }
 
 void HistoryModel::addSelection(const QString& datasetId, const QString& name, const QString& type,
-                                int count, const Interaction& input)
+                                int count, const Interaction& input, std::optional<ClusterSelection> clusters)
 {
     // An explicit deselection can be the first event after clearing history.
     // Ignore repeated automatic notifications for an empty selection.
@@ -270,7 +291,12 @@ void HistoryModel::addSelection(const QString& datasetId, const QString& name, c
     if (_paused)
         return;
 
-    prepare("selection", input).selections.insert(datasetId, Selection{name, type, count});
+    if (!input.sequence || input.selectionDatasetId != datasetId)
+        clusters.reset();
+    else if (clusters && clusters->names.size() != count)
+        clusters->names.clear();
+
+    prepare("selection", input).selections.insert(datasetId, Selection{name, type, count, std::move(clusters)});
 }
 
 void HistoryModel::addCommand(const QString& key, const QString& title, const QString& source,
@@ -390,6 +416,7 @@ void HistoryModel::commit(Pending batch)
     bool background = !input.sequence && !opened;
     QString icon, title, subtitle;
     QStringList details;
+    bool clusterSummary = false;
     const Change* main = nullptr;
     if (opened) {
         record.activity = Activity::Views;
@@ -431,7 +458,11 @@ void HistoryModel::commit(Pending batch)
         if (primary != selections.cend()) {
             // Lead with the dataset the user edited, even if linked datasets
             // reported their results first or contain many more selected items.
-            title = primary->count == 0 ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(primary->count));
+            clusterSummary = primary->clusters.has_value();
+            if (clusterSummary)
+                title = clusterTitle(*primary, details);
+            else
+                title = primary->count == 0 ? tr("Selection cleared") : tr("%1 selected").arg(QLocale().toString(primary->count));
             subtitle = tr("%1 · %2").arg(primary->name, input.plugin);
         } else if (selections.size() == 1) {
             const auto& selection = selections.first();
@@ -507,12 +538,15 @@ void HistoryModel::commit(Pending batch)
             subtitle += tr(" · %1").arg(main->source.section(" / ", 0, 0));
         details << main->source << tr("Previous value · %1").arg(main->before) << tr("New value · %1").arg(main->after);
     }
+    // The cluster headline and subtitle already identify the count and input.
+    const bool hasClusterDetail = clusterSummary && !details.isEmpty();
     if (background && !input.sequence)
         details << tr("No matching input observed");
-    else if (!input.selectionDatasetId.isEmpty())
-        details << tr("Input in · %1").arg(input.plugin);
-    else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other &&
-             record.views.size() <= 1)
+    else if (!input.selectionDatasetId.isEmpty()) {
+        if (!clusterSummary)
+            details << tr("Input in · %1").arg(input.plugin);
+    } else if (!direct && !directCommand && !input.plugin.isEmpty() && input.kind == Interaction::Kind::Other &&
+               record.views.size() <= 1)
         details << tr("Recent input · %1").arg(input.plugin);
 
     for (const auto& command : std::as_const(batch.commands))
@@ -525,7 +559,7 @@ void HistoryModel::commit(Pending batch)
         const auto count = selection.count == 0 ? tr("Cleared") : tr("%1 selected").arg(QLocale().toString(selection.count));
         return tr("%1 (%2) · %3").arg(selection.name, selection.type, count);
     };
-    if (primary != selections.cend())
+    if (primary != selections.cend() && !clusterSummary)
         details << selectionDetail(*primary);
     for (auto it = selections.cbegin(); it != selections.cend(); ++it)
         if (it != primary)
@@ -540,7 +574,9 @@ void HistoryModel::commit(Pending batch)
         }
         details << tr("Related views · %1").arg(related.values().join(", "));
     }
-    appendEntry(icon, title, subtitle, details, record);
+    auto* entry = appendEntry(icon, title, subtitle, details, record);
+    if (hasClusterDetail)
+        entry->child(0)->setData(true, WrappedDetail);
 }
 
 void HistoryModel::beginRun(const QString& id, const QString& name, const QString& output,

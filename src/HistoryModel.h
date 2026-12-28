@@ -15,6 +15,7 @@ namespace history {
 // Roles of shared ManiVault controls, independent of the plugin hosting them.
 enum class Setting { Parameter, Choice, Dataset, Zoom, Viewport, Tool };
 enum class Activity { Views, Datasets, Selection, Navigation, Analysis, Other };
+QString activityLabel(Activity activity);
 
 struct Context {
     QString pluginId, name;
@@ -76,6 +77,7 @@ public:
     void toggleBookmark(const QModelIndex& index);
     void setAnnotation(const QModelIndex& index, const QString& text);
     bool hasBookmarks() const { return _bookmarkCount > 0; }
+    int bookmarkCount() const { return _bookmarkCount; }
     bool hasAnnotations() const { return _annotationCount > 0; }
     void setActiveView(const QString& id, const QString& name);
     const QString& activeViewId() const { return _activeViewId; }

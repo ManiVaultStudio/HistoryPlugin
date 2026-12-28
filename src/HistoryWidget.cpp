@@ -1,4 +1,5 @@
 #include "HistoryWidget.h"
+#include "HistoryExport.h"
 #include "HistoryModel.h"
 
 #include <QApplication>
@@ -179,21 +180,21 @@ std::function<void()> installFilters(QToolButton* button, HistoryModel& history,
     grid->addWidget(all, 4, 0, 1, 3);
     struct ActivityOption {
         Activity category;
-        QString label, toolTip;
+        QString toolTip;
     };
     const ActivityOption options[] = {
-        {Activity::Views, QObject::tr("Views"), QObject::tr("Opening and closing views.")},
-        {Activity::Datasets, QObject::tr("Datasets"), QObject::tr("Creating, importing, assigning and removing datasets.")},
-        {Activity::Selection, QObject::tr("Selection"), QObject::tr("Changing selections and adjusting selection tools.")},
-        {Activity::Navigation, QObject::tr("Navigation"), QObject::tr("Zooming, panning and resetting the view.")},
-        {Activity::Analysis, QObject::tr("Analysis"), QObject::tr("Settings and runs of analysis plugins.")},
-        {Activity::Other, QObject::tr("Other"), QObject::tr("Dimension changes, visual settings and other commands.")}
+        {Activity::Views, QObject::tr("Opening and closing views.")},
+        {Activity::Datasets, QObject::tr("Creating, importing, assigning and removing datasets.")},
+        {Activity::Selection, QObject::tr("Changing selections and adjusting selection tools.")},
+        {Activity::Navigation, QObject::tr("Zooming, panning and resetting the view.")},
+        {Activity::Analysis, QObject::tr("Settings and runs of analysis plugins.")},
+        {Activity::Other, QObject::tr("Dimension changes, visual settings and other commands.")}
     };
     QMap<Activity, QCheckBox*> activities;
     const int firstActivityRow = grid->rowCount();
     int i = 0;
-    for (const auto& [category, label, toolTip] : options) {
-        auto* box = new QCheckBox(label, content);
+    for (const auto& [category, toolTip] : options) {
+        auto* box = new QCheckBox(activityLabel(category), content);
         box->setToolTip(toolTip);
         box->setChecked(true);
         grid->addWidget(box, firstActivityRow + i / 2, i % 2 ? 2 : 0, 1, i % 2 ? 1 : 2);
@@ -746,9 +747,18 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     layout->addWidget(pages, 1);
 
     auto* status = new QLabel(this);
+    status->setWordWrap(true);
     status->setToolTip(tr("This session keeps all bookmarks, their annotations and the latest %1 other entries. Opening or creating a project clears them.")
                            .arg(HistoryModel::maximumEntries));
-    layout->addWidget(status);
+    auto* exportButton = new QToolButton(this);
+    exportButton->setText(tr("Export"));
+    exportButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    exportButton->setToolTip(tr("Export history as Markdown."));
+    installMarkdownExport(exportButton, history, *filter);
+    auto* footer = new QHBoxLayout();
+    footer->addWidget(status, 1);
+    footer->addWidget(exportButton);
+    layout->addLayout(footer);
 
     const auto refreshPause = [pause, icon](bool paused) {
         pause->setText(paused ? tr("Resume") : tr("Pause"));
@@ -758,6 +768,7 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
     const auto refresh = [=, &history] {
         const bool paused = history.isPaused();
         clear->setEnabled(history.rowCount() > 0);
+        exportButton->setEnabled(history.rowCount() > 0);
         pages->setCurrentWidget(filter->rowCount() ? static_cast<QWidget*>(tree) : empty);
         if (!filter->rowCount()) {
             empty->setText(history.rowCount() && search->text().isEmpty() && !filter->active()
@@ -766,8 +777,8 @@ HistoryWidget::HistoryWidget(HistoryModel& history, IconProvider icon, QWidget* 
                            paused ? tr("Recording paused") : tr("Open a view, select data or change a setting to start."));
         }
         const auto count = filter->rowCount() == history.rowCount() ? QString::number(history.rowCount())
-                                                    : tr("%1 of %2").arg(filter->rowCount()).arg(history.rowCount());
-        status->setText(tr("%1  ·  %2").arg(paused ? tr("Paused") : tr("This session"), count));
+                                                    : tr("%1/%2").arg(filter->rowCount()).arg(history.rowCount());
+        status->setText(tr("%1 · %2").arg(paused ? tr("Paused") : tr("This session"), count));
     };
 
     tree->setupFilters(filters, search, refresh);

@@ -40,6 +40,8 @@ set(MODELS
     src/HistoryModel.cpp
 )
 set(UI
+    src/HistoryExport.h
+    src/HistoryExport.cpp
     src/HistoryWidget.h
     src/HistoryWidget.cpp
 )

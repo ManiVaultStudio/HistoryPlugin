@@ -20,6 +20,19 @@ QString elapsedText(qint64 milliseconds)
 
 } // namespace
 
+QString activityLabel(Activity activity)
+{
+    switch (activity) {
+        case Activity::Views:      return QObject::tr("Views");
+        case Activity::Datasets:   return QObject::tr("Datasets");
+        case Activity::Selection:  return QObject::tr("Selection");
+        case Activity::Navigation: return QObject::tr("Navigation");
+        case Activity::Analysis:   return QObject::tr("Analysis");
+        case Activity::Other:      return QObject::tr("Other");
+    }
+    return {};
+}
+
 void Record::include(const Context& context)
 {
     if (!context.pluginId.isEmpty()) {
